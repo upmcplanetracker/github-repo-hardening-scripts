@@ -12,5 +12,5 @@ Usage
 -----  
 1. **Install GitHub CLI:** `sudo apt install gh`
 2. **Authenticate:** `gh auth login`
-3. **Download & Make Executable:** `wget https://raw.githubusercontent.com/upmcplanetracker/github-repo-hardening-scripts/main/harden-github.sh && chmod +x harden-github.sh`
-4. **Run:** `./harden-github.sh`
+3. **Download & Make Executable:** `wget https://raw.githubusercontent.com/upmcplanetracker/github-repo-hardening-scripts/main/harden-github && chmod +x harden-github`
+4. **Run:** `./harden-github`
