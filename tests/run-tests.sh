@@ -250,7 +250,8 @@ route PATCH repos/o/r 200 "$(repo_json '.security_and_analysis.secret_scanning_p
 run
 check "exit 1 (required feature)" test "$RC" -eq 1
 check "push protection failure" grep -q "secret_scanning_push_protection request accepted but status is still 'disabled'" <<<"$OUT"
-check "validity checks is a notice" grep -q "⚠ secret_scanning_validity_checks request accepted" <<<"$OUT"
+check "optional feature is info, not a notice" grep -q "ℹ secret_scanning_validity_checks not available" <<<"$OUT"
+check "optional feature does not add notice" grep -q "Compliant with notices:    0" <<<"$OUT"
 teardown
 
 TEST="private free-plan repo: unavailable features are notices"

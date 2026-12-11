@@ -35,7 +35,8 @@ Baseline (always applied)
 2. **Secret scanning**: `secret_scanning`, then `secret_scanning_push_protection`. Each one is enabled
    in its own request, and the response is checked to confirm it took effect.
    `secret_scanning_validity_checks` and `secret_scanning_non_provider_patterns` are also tried. If
-   GitHub does not offer them for a repository, they are reported as notices, not failures.
+   GitHub does not offer them for a repository, they are reported as an `ℹ` info line. They do not
+   count as notices or failures.
 3. **Private vulnerability reporting**, on public repositories only.
 
 Opt-in features
