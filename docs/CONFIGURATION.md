@@ -1,0 +1,136 @@
+Configuration
+=============
+
+Requirements
+------------
+
+* bash 4 or newer, `gh`, `jq`, `base64`
+* `gh` authenticated as a user with **admin** rights on the target repositories
+  (`gh auth login --scopes repo,security_events`). `GH_TOKEN` / `GH_HOST` work as usual for `gh`.
+  The script checks this at startup by calling the API, not with `gh auth status`.
+
+Options
+-------
+
+| Option | Effect |
+|---|---|
+| *(none)* | Every non-archived repository owned by the authenticated user, baseline only |
+| `--owner NAME` | Every non-archived repository of user or organization `NAME` |
+| `--repo OWNER/NAME` | Only this repository. Repeat it for more than one. Cannot be combined with `--owner` |
+| `--skip-forks` | Leave forked repositories alone |
+| `--dependabot` | Dependabot alerts, security updates and `.github/dependabot.yml` (see below) |
+| `--codeql` | CodeQL default setup with the `extended` query suite (see below) |
+| `--actions` | GitHub Actions hardening (see below) |
+| `--all` | `--dependabot --codeql --actions` |
+| `-n`, `--dry-run` | Read the current state and print the writes it would make, without making them |
+| `-h`, `--help` | Show usage |
+
+Baseline (always applied)
+-------------------------
+
+1. **Branch protection** on the default branch: `enforce_admins` on, force pushes off, branch deletion off.
+   The current protection is read first. The script keeps everything that is already set (required
+   reviews, status checks, push restrictions, linear history, conversation resolution, lock and fork
+   sync) and changes only those three settings. If they are already set, it sends no request at all.
+2. **Secret scanning**: `secret_scanning`, then `secret_scanning_push_protection`. Each one is enabled
+   in its own request, and the response is checked to confirm it took effect.
+   `secret_scanning_validity_checks` and `secret_scanning_non_provider_patterns` are also tried. If
+   GitHub does not offer them for a repository, they are reported as notices, not failures.
+3. **Private vulnerability reporting**, on public repositories only.
+
+Opt-in features
+---------------
+
+Opt-in features are **never disabled or rewritten**:
+
+* If you leave out the flag, the script makes no Dependabot, CodeQL or Actions API calls, so
+  whatever you have already enabled stays exactly as it is.
+* If you pass the flag, any part that is already on is skipped. Only parts that are off get
+  turned on.
+
+### `--dependabot`
+
+1. Dependabot alerts (done first, because security updates require alerts).
+2. Dependabot security updates.
+3. `.github/dependabot.yml` for the `github-actions` ecosystem, committed directly to the default
+   branch. This happens only when **all** of these are true:
+   * neither `.github/dependabot.yml` nor `.github/dependabot.yaml` exists. An existing file is
+     never modified.
+   * the repository has a `.github/workflows` directory, so there is something to update.
+   * the lookups for those files returned a definite 404. Any other error, such as a rate limit,
+     a 5xx error or a permissions problem, stops the step instead of risking a duplicate commit.
+
+   The file it commits:
+
+       version: 2
+       updates:
+         - package-ecosystem: "github-actions"
+           directory: "/"
+           schedule:
+             interval: "weekly"
+
+### `--codeql`
+
+* If default setup is already `configured`, it is left alone, whatever its query suite and languages.
+* If a CodeQL workflow (advanced setup) has already uploaded analyses, it is left alone.
+* Otherwise the script enables default setup with the `extended` suite. The first analysis runs
+  asynchronously, so check the repository's Security tab.
+* Repositories with no supported languages are reported as `ℹ skipped`, not as failures.
+
+### `--actions`
+
+* The default `GITHUB_TOKEN` permission is set to **read**, and Actions is not allowed to approve
+  pull requests. Workflows that need write access must declare a `permissions:` block. Check your
+  release and publish workflows before you turn this on.
+* On public repositories, fork pull request workflows need approval for **all external
+  contributors**.
+* If an organization policy locks these settings, the script reports a notice.
+
+Reliability
+-----------
+
+* **Retries:** transport errors, HTTP 429, 5xx and 403 rate-limit responses are retried up to 3
+  times. Each wait follows `Retry-After` or `X-RateLimit-Reset`, capped at 300 seconds per wait.
+  Any longer wait is reported as a failure.
+* **Idempotence:** every write is preceded by a read, so a re-run changes nothing on a compliant
+  repository. If the response to a file commit was lost, the retry detects the existing file and
+  does not commit it twice.
+* **Isolation:** each repository runs in its own subshell. Unexpected API data or an internal
+  error fails only that repository, and the run continues with the next one.
+* **Interruption:** Ctrl-C or SIGTERM prints the summary, names the repository that was in
+  progress, and exits with code 130. Settings applied before the interruption stay applied, and
+  re-running is safe.
+* **Listing:** if listing your repositories fails, the script stops with exit code 2. It no longer
+  reports "0 hardened" as a success. A warning is printed if the 5000-repository listing limit is
+  reached.
+* Branch names are URL-encoded, so names containing `/`, `#` or `%` work.
+* Do not run two copies against the same account at the same time.
+
+Output and exit codes
+---------------------
+
+Each step prints `✓` (compliant or changed), `ℹ` (not applicable), `⚠` (notice: the feature is not
+available for this repository or plan) or `✗` (failure, followed by the HTTP status and GitHub's
+message).
+
+| Code | Meaning |
+|---|---|
+| 0 | Every repository is compliant, or compliant with notices |
+| 1 | One or more repositories failed. They are listed in the summary |
+| 2 | Usage error, missing dependency, authentication failure or listing failure |
+| 130 | Interrupted |
+
+Plan limits
+-----------
+
+On a free personal account, private repositories cannot use branch protection, private
+vulnerability reporting, or (without GitHub Advanced Security) secret scanning or CodeQL. These
+show up as notices, not failures, so a scheduled run does not fail on every pass.
+
+Development
+-----------
+
+    tests/run-tests.sh                                   # offline tests, uses tests/fake-gh
+    shellcheck -x harden-github tests/run-tests.sh tests/fake-gh
+
+CI runs both on every push and pull request.

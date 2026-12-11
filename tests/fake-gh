@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# fake-gh — stand-in for the gh CLI used by tests/run-tests.sh.
+#
+# Reads canned responses from $FAKE_GH_DIR/routes, one per line, tab-separated:
+#   METHOD <TAB> PATH <TAB> STATUS <TAB> BODY
+# Repeated METHOD+PATH lines are served in order (the last one repeats). STATUS 000 simulates
+# a transport failure. Unmatched requests get 404. Every call is appended to $FAKE_GH_DIR/calls
+# as "METHOD PATH BODY". `gh repo list` prints $FAKE_GH_DIR/repo_list, or fails if
+# $FAKE_GH_DIR/repo_list_fail exists.
+set -euo pipefail
+d=${FAKE_GH_DIR:?FAKE_GH_DIR not set}
+
+if [[ ${1-} == repo && ${2-} == list ]]; then
+    echo "LIST repo list ${*:3}" >>"$d/calls"
+    if [[ -e $d/repo_list_fail ]]; then
+        echo "GraphQL: something went wrong" >&2
+        exit 1
+    fi
+    cat "$d/repo_list"
+    exit 0
+fi
+[[ ${1-} == api ]] || { echo "fake-gh: unsupported: $*" >&2; exit 99; }
+shift
+
+method=GET path="" input=0
+while (($#)); do
+    case $1 in
+        -X) method=$2; shift 2 ;;
+        -H) shift 2 ;;
+        --input) input=1; shift 2 ;;
+        --include | -i) shift ;;
+        *) path=$1; shift ;;
+    esac
+done
+body=""
+if ((input)); then body=$(cat); fi
+printf '%s %s %s\n' "$method" "$path" "$body" >>"$d/calls"
+if [[ -e $d/hang && $(cat "$d/hang") == "$method $path" ]]; then
+    command -p sleep 30 # real sleep (PATH shim bypassed); used by the interrupt test
+fi
+
+key=$(printf '%s %s' "$method" "$path" | md5sum | cut -c1-16)
+mkdir -p "$d/count"
+n=$(cat "$d/count/$key" 2>/dev/null || echo 0)
+echo $((n + 1)) >"$d/count/$key"
+
+mapfile -t hits < <(awk -F'\t' -v m="$method" -v p="$path" '$1 == m && $2 == p' "$d/routes" 2>/dev/null || true)
+if ((${#hits[@]} == 0)); then
+    status=404 resp='{"message":"Not Found"}'
+else
+    i=$((n < ${#hits[@]} ? n : ${#hits[@]} - 1))
+    IFS=$'\t' read -r _ _ status resp <<<"${hits[$i]}"
+fi
+
+if [[ $status == 000 ]]; then
+    echo "Post \"https://api.github.com/$path\": read: connection reset by peer" >&2
+    exit 1
+fi
+printf 'HTTP/2.0 %s X\r\nContent-Type: application/json\r\n' "$status"
+[[ $status != 429 ]] || printf 'Retry-After: 1\r\n'
+printf '\r\n%s' "$resp"
+if ((status >= 400)); then
+    echo "gh: $(jq -r '.message // "error"' <<<"$resp" 2>/dev/null) (HTTP $status)" >&2
+    exit 1
+fi

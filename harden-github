@@ -1,134 +1,704 @@
-#!/bin/bash
-set -euo pipefail
+#!/usr/bin/env bash
+# harden-github — apply a security baseline to GitHub repositories with the gh CLI.
+#
+# Default baseline (always applied):
+#   * branch protection on the default branch (enforce admins, no force push, no deletion),
+#     merged into any existing protection instead of replacing it
+#   * secret scanning, push protection, validity checks, non-provider patterns
+#   * private vulnerability reporting (public repositories)
+# Opt-in:
+#   --dependabot  Dependabot alerts, security updates, and a github-actions dependabot.yml
+#   --codeql      CodeQL default setup with the extended query suite
+# Opt-in features are never disabled or rewritten: without the flag they are not touched at
+# all, and with the flag anything already enabled (or an existing dependabot.yml / CodeQL
+# configuration) is left as it is.
+#   --actions     read-only default GITHUB_TOKEN, Actions cannot approve PRs,
+#                 fork PR workflows from all external contributors need approval (public repos)
+#
+# Every setting is read before it is written, so re-runs make no changes to compliant
+# repositories. See docs/CONFIGURATION.md for details. Run with --help for options.
 
-gh auth status >/dev/null 2>&1 || { echo "GitHub CLI not authenticated"; exit 1; }
+set -Eeuo pipefail
 
-success_count=0
-fail_count=0
+if ((BASH_VERSINFO[0] < 4)); then
+    echo "harden-github: bash >= 4 required (found $BASH_VERSION)" >&2
+    exit 2
+fi
 
-DEPENDABOT_YML_CONTENT=$(cat <<'EOF' | base64 -w 0
-version: 2
+readonly API_VERSION="2022-11-28"
+readonly MAX_ATTEMPTS=4          # tries per API call (1 + 3 retries)
+readonly MAX_WAIT=300            # longest single back-off, seconds
+readonly LIST_LIMIT=5000         # gh repo list cap; a warning is printed if reached
+
+readonly DEPENDABOT_YML='version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+'
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+DO_DEPENDABOT=0
+DO_CODEQL=0
+DO_ACTIONS=0
+DRY_RUN=0
+SKIP_FORKS=0
+OWNER=""
+REPOS=()
+
+usage() {
+    cat <<'EOF'
+Usage: harden-github [options]
+
+Targets (default: every non-archived repository owned by the authenticated user)
+  --owner NAME        harden every non-archived repository of user/org NAME
+  --repo OWNER/NAME   harden only this repository (repeatable)
+  --skip-forks        do not touch forked repositories
+
+Opt-in features (off by default)
+  --dependabot        Dependabot alerts + security updates + .github/dependabot.yml
+  --codeql            CodeQL default setup (extended query suite)
+  --actions           read-only GITHUB_TOKEN default, no PR approval by Actions,
+                      approval required for fork PR workflows (public repos)
+  --all               all opt-in features
+
+Other
+  -n, --dry-run       read current state and print the changes without making them
+  -h, --help          show this help
+
+Exit status: 0 all repositories compliant, 1 one or more failed,
+             2 usage/setup error, 130 interrupted.
 EOF
-)
-
-while IFS= read -r repo; do
-    [[ -n "$repo" ]] || continue
-    
-    echo "--- Hardening $repo ---"
-    
-    # Skip archived repos
-    is_archived=$(gh api "repos/$repo" --jq .archived 2>/dev/null || echo false)
-    if [[ "$is_archived" == "true" ]]; then
-        echo "ℹ SKIPPED: $repo is archived (read-only)."
-        continue
-    fi
-
-    default_branch=$(gh api "repos/$repo" --jq .default_branch 2>/dev/null || true)
-    if [[ -z "$default_branch" ]]; then
-        echo "ERROR: Could not determine default branch for $repo, skipping."
-        fail_count=$((fail_count + 1))
-        continue
-    fi
-
-    repo_fail=0
-
-    # 1. Apply Branch Protection Rules
-    if ! gh api -X PUT "repos/$repo/branches/$default_branch/protection" \
-      --input - <<EOF >/dev/null 2>&1
-{
-  "required_status_checks": null,
-  "enforce_admins": true,
-  "required_pull_request_reviews": null,
-  "restrictions": null,
-  "allow_force_pushes": false,
-  "allow_deletions": false,
-  "required_linear_history": false
 }
-EOF
-    then
-        echo "⚠ WARNING: Failed to apply branch protection."
-        repo_fail=1
-    fi
 
-    # 2. Enable Security Features
-    if ! gh api -X PATCH "repos/$repo" \
-      --input - <<EOF >/dev/null 2>&1
-{
-  "security_and_analysis": {
-    "secret_scanning": { "status": "enabled" },
-    "secret_scanning_push_protection": { "status": "enabled" },
-    "secret_scanning_validity_checks": { "status": "enabled" },
-    "dependabot_security_updates": { "status": "enabled" }
-  }
+# die MESSAGE — print a fatal setup error and exit 2.
+die() {
+    echo "harden-github: $*" >&2
+    exit 2
 }
-EOF
-    then
-        echo "⚠ WARNING: Failed to enable secret scanning / Dependabot updates."
-        repo_fail=1
-    fi
 
-    # 3. Enable Dependabot Alerts
-    if ! gh api -X PUT "repos/$repo/vulnerability-alerts" >/dev/null 2>&1; then
-        echo "⚠ WARNING: Failed to enable Dependabot alerts."
-        repo_fail=1
-    fi
-
-    # 4. Enable Private Vulnerability Reporting
-    if ! gh api -X PUT "repos/$repo/private-vulnerability-reporting" >/dev/null 2>&1; then
-        echo "⚠ WARNING: Failed to enable private vulnerability reporting."
-        repo_fail=1
-    fi
-
-    # 5. Enable CodeQL Code Scanning (Default Setup)
-    if ! gh api -X PATCH "repos/$repo/code-scanning/default-setup" \
-      --input - <<EOF >/dev/null 2>&1
-{
-  "state": "configured",
-  "query_suite": "extended"
+# need_arg OPTION VALUE — fail unless the option was given a non-empty, non-flag value.
+need_arg() {
+    [[ -n ${2-} && ${2-} != -* ]] || die "$1 needs a value (see --help)"
 }
-EOF
-    then
-        echo "ℹ CodeQL default setup skipped (repo may lack supported languages)."
+
+while (($#)); do
+    case $1 in
+        --dependabot) DO_DEPENDABOT=1 ;;
+        --codeql) DO_CODEQL=1 ;;
+        --actions) DO_ACTIONS=1 ;;
+        --all) DO_DEPENDABOT=1 DO_CODEQL=1 DO_ACTIONS=1 ;;
+        --skip-forks) SKIP_FORKS=1 ;;
+        -n | --dry-run) DRY_RUN=1 ;;
+        --owner) need_arg "$1" "${2-}"; OWNER=$2; shift ;;
+        --owner=*) OWNER=${1#*=} ;;
+        --repo) need_arg "$1" "${2-}"; REPOS+=("$2"); shift ;;
+        --repo=*) REPOS+=("${1#*=}") ;;
+        -h | --help) usage; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+done
+
+[[ -z $OWNER || ${#REPOS[@]} -eq 0 ]] || die "--owner and --repo are mutually exclusive"
+[[ -z $OWNER || $OWNER =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die "invalid --owner: $OWNER"
+for r in "${REPOS[@]}"; do
+    [[ $r =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] || die "invalid --repo (want OWNER/NAME): $r"
+done
+
+for cmd in gh jq base64; do
+    command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
+done
+
+DEPENDABOT_YML_B64=$(printf '%s' "$DEPENDABOT_YML" | base64 | tr -d '\n')
+readonly DEPENDABOT_YML_B64
+
+# ---------------------------------------------------------------------------
+# Run state, temp files, signal handling
+# ---------------------------------------------------------------------------
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/harden-github.XXXXXX")
+ERR_FILE="$TMP_DIR/stderr"
+CURRENT_REPO=""
+INTERRUPTED=0
+SUMMARY_DONE=0
+n_ok=0 n_notice=0 n_fail=0 n_skip=0
+FAILED_REPOS=()
+
+# summary — print totals once; called from the EXIT trap so it also runs after a crash or Ctrl-C.
+summary() {
+    ((SUMMARY_DONE)) && return 0
+    SUMMARY_DONE=1
+    echo "=========================================="
+    ((INTERRUPTED)) && echo "INTERRUPTED while processing: ${CURRENT_REPO:-<none>} (re-running is safe)"
+    ((DRY_RUN)) && echo "DRY RUN: no changes were made."
+    echo "Compliant:                 $n_ok"
+    echo "Compliant with notices:    $n_notice"
+    echo "Skipped:                   $n_skip"
+    echo "Failed:                    $n_fail"
+    if ((${#FAILED_REPOS[@]})); then
+        printf '  - %s\n' "${FAILED_REPOS[@]}"
     fi
+    echo "=========================================="
+}
 
-    # 6. Commit dependabot.yml if missing (HTTP status check fix)
-    has_yml=0
-    has_yaml=0
+on_exit() {
+    local rc=$?
+    summary
+    rm -rf "$TMP_DIR"
+    exit "$rc"
+}
 
-    gh api --silent "repos/$repo/contents/.github/dependabot.yml" >/dev/null 2>&1 && has_yml=1 || true
-    gh api --silent "repos/$repo/contents/.github/dependabot.yaml" >/dev/null 2>&1 && has_yaml=1 || true
+on_signal() {
+    INTERRUPTED=1
+    exit 130
+}
 
-    if [[ "$has_yml" -eq 0 && "$has_yaml" -eq 0 ]]; then
-        echo "  -> .github/dependabot.yml missing. Creating..."
-        if ! gh api -X PUT "repos/$repo/contents/.github/dependabot.yml" \
-          -f message="ci: add basic dependabot.yml" \
-          -f content="$DEPENDABOT_YML_CONTENT" \
-          -f branch="$default_branch" >/dev/null 2>&1; then
-            echo "⚠ WARNING: Failed to commit .github/dependabot.yml"
-            repo_fail=1
+trap on_exit EXIT
+trap on_signal INT TERM
+
+# ---------------------------------------------------------------------------
+# Output helpers (per-repo state lives in REPO_RC: 0 ok, 2 notices, 1 failed)
+# ---------------------------------------------------------------------------
+REPO_RC=0
+ok()     { echo "  ✓ $*"; }
+info()   { echo "  ℹ $*"; }
+notice() { echo "  ⚠ $*"; ((REPO_RC == 1)) || REPO_RC=2; }
+fail()   { echo "  ✗ $*"; REPO_RC=1; }
+
+# ---------------------------------------------------------------------------
+# GitHub API wrapper
+# ---------------------------------------------------------------------------
+API_STATUS=000
+API_BODY=""
+API_MSG=""
+
+# header_value HEADERS NAME — print the value of header NAME (case-insensitive) or nothing.
+header_value() {
+    awk -v k="$2" 'BEGIN { IGNORECASE = 1 } { i = index($0, ":"); if (i && tolower(substr($0, 1, i - 1)) == k) { print substr($0, i + 2); exit } }' <<<"$1"
+}
+
+# api METHOD PATH [JSON_BODY]
+#   One REST call through `gh api --include`. Sets API_STATUS (HTTP code, 000 = no response),
+#   API_BODY and API_MSG (error message). Returns 0 on 2xx, 1 otherwise.
+#   Retries transport errors, 429, 5xx and 403 rate-limit responses with back-off, honouring
+#   Retry-After and X-RateLimit-Reset (capped at MAX_WAIT). All retried calls are idempotent
+#   PUT/PATCH/GET requests; the one non-idempotent write (contents PUT) is guarded by its caller.
+#   In --dry-run mode non-GET calls are printed and reported as successful without being sent.
+api() {
+    local method=$1 path=$2 body=${3-}
+    local attempt=1 raw rc headers wait retry_after remaining reset now
+    if ((DRY_RUN)) && [[ $method != GET ]]; then
+        echo "    [dry-run] $method $path${body:+ $body}"
+        API_STATUS=000 API_BODY="" API_MSG=""
+        return 0
+    fi
+    local -a args=(api --include -X "$method" -H "Accept: application/vnd.github+json"
+        -H "X-GitHub-Api-Version: $API_VERSION" "$path")
+    while :; do
+        if [[ -n $body ]]; then
+            raw=$(gh "${args[@]}" --input - <<<"$body" 2>"$ERR_FILE") && rc=0 || rc=$?
         else
-            echo "  ✓ Added .github/dependabot.yml"
+            raw=$(gh "${args[@]}" </dev/null 2>"$ERR_FILE") && rc=0 || rc=$?
+        fi
+        raw=${raw//$'\r'/}
+        API_STATUS=000 API_BODY="" API_MSG="" headers=""
+        if [[ $raw =~ ^HTTP/[0-9.]+\ ([0-9]{3}) ]]; then
+            API_STATUS=${BASH_REMATCH[1]}
+            headers=${raw%%$'\n\n'*}
+            [[ $raw != *$'\n\n'* ]] || API_BODY=${raw#*$'\n\n'}
+        elif ((rc == 0)); then
+            API_STATUS=200 API_BODY=$raw
+        fi
+        if ((rc == 0)) && [[ $API_STATUS == 2* ]]; then
+            return 0
+        fi
+        API_MSG=$(jq -r '.message // empty' <<<"$API_BODY" 2>/dev/null || true)
+        [[ -n $API_MSG ]] || API_MSG=$(tr '\n' ' ' <"$ERR_FILE" | sed 's/ *$//')
+        [[ -n $API_MSG ]] || API_MSG="no error message"
+
+        case $API_STATUS in
+            000 | 429 | 500 | 502 | 503 | 504) ;;
+            403) [[ $API_MSG =~ [Rr]ate\ limit ]] || return 1 ;;
+            *) return 1 ;;
+        esac
+        ((attempt < MAX_ATTEMPTS)) || return 1
+
+        retry_after=$(header_value "$headers" retry-after)
+        remaining=$(header_value "$headers" x-ratelimit-remaining)
+        reset=$(header_value "$headers" x-ratelimit-reset)
+        if [[ $retry_after =~ ^[0-9]+$ ]]; then
+            wait=$retry_after
+        elif [[ $remaining == 0 && $reset =~ ^[0-9]+$ ]]; then
+            # Reset is a UTC epoch; clamp so local clock skew can never produce a negative sleep.
+            now=$(date -u +%s)
+            wait=$((reset - now + 1))
+            ((wait >= 1)) || wait=1
+        else
+            wait=$((2 ** attempt))
+        fi
+        if ((wait > MAX_WAIT)); then
+            API_MSG="$API_MSG (retry would need ${wait}s, over the ${MAX_WAIT}s cap)"
+            return 1
+        fi
+        echo "    … HTTP $API_STATUS on $method $path, retry $attempt/$((MAX_ATTEMPTS - 1)) in ${wait}s" >&2
+        sleep "$wait"
+        attempt=$((attempt + 1))
+    done
+}
+
+# api_err — "HTTP <code>: <message>" for the last failed call.
+api_err() { echo "HTTP $API_STATUS: $API_MSG"; }
+
+# plan_limited — true when the last failure means the feature is not offered for this
+# repository/plan (as opposed to a permission or transient error).
+plan_limited() {
+    [[ $API_STATUS =~ ^(403|404|422)$ ]] &&
+        [[ ${API_MSG,,} =~ upgrade\ to\ github|make\ this\ repository\ public|advanced\ security|code\ security|secret\ protection|not\ available|not\ enabled\ for ]]
+}
+
+# urlenc STRING — percent-encode for use as one URL path segment.
+urlenc() { jq -rn --arg s "$1" '$s|@uri'; }
+
+# ---------------------------------------------------------------------------
+# Per-repository state, filled by load_repo
+# ---------------------------------------------------------------------------
+R="" R_JSON="" R_BRANCH="" R_BRANCH_ENC="" R_PRIVATE="" R_HAS_BRANCH=0
+
+# load_repo — read repository metadata; returns 3 to skip, 1 on failure, 0 to continue.
+load_repo() {
+    if ! api GET "repos/$R"; then
+        fail "read repository: $(api_err)"
+        return 1
+    fi
+    R_JSON=$API_BODY
+    local archived fork admin meta
+    # Validate types before trusting anything; git forbids control characters (incl. tab) in
+    # branch names, so tab-separating is safe and the branch goes last regardless.
+    if ! meta=$(jq -er '
+            select((.archived, .fork, .private) | type == "boolean")
+            | select(.default_branch | type == "string" and length > 0)
+            | [.archived, .fork, .private, (.permissions.admin // false), .default_branch]
+            | map(tostring) | join("\t")' <<<"$R_JSON" 2>/dev/null); then
+        fail "unexpected repository metadata from API"
+        return 1
+    fi
+    IFS=$'\t' read -r archived fork R_PRIVATE admin R_BRANCH <<<"$meta"
+    if [[ $archived == true ]]; then
+        info "archived (read-only), skipped"
+        return 3
+    fi
+    if [[ $fork == true ]] && ((SKIP_FORKS)); then
+        info "fork, skipped (--skip-forks)"
+        return 3
+    fi
+    if [[ $admin != true ]]; then
+        fail "admin permission required on $R"
+        return 1
+    fi
+    R_BRANCH_ENC=$(urlenc "$R_BRANCH")
+    if api GET "repos/$R/branches/$R_BRANCH_ENC"; then
+        R_HAS_BRANCH=1
+    elif [[ $API_STATUS == 404 ]]; then
+        R_HAS_BRANCH=0
+        notice "default branch '$R_BRANCH' does not exist yet (empty repository); branch-level steps skipped"
+    else
+        R_HAS_BRANCH=0
+        fail "read default branch '$R_BRANCH': $(api_err)"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Baseline: branch protection
+# ---------------------------------------------------------------------------
+
+# Converts a GET .../protection response (or {} when unprotected) into a PUT body that keeps
+# every existing setting and only forces enforce_admins=true, allow_force_pushes=false,
+# allow_deletions=false. A plain PUT would otherwise reset required reviews, status checks,
+# push restrictions, linear history, etc. to "off".
+# shellcheck disable=SC2016  # jq program, $k is a jq variable
+readonly PROTECTION_JQ='
+def actors: { users: [ (.users // [])[] | .login ],
+              teams: [ (.teams // [])[] | .slug ],
+              apps:  [ (.apps  // [])[] | .slug ] };
+def nonempty_actors: actors | select((.users + .teams + .apps) | length > 0);
+def flag($k): (.[$k].enabled // false);
+{
+  required_status_checks:
+    (if .required_status_checks == null then null
+     else .required_status_checks
+       | { strict: (.strict // false),
+           checks: (if .checks != null
+                    then [ .checks[] | { context } + (if .app_id == null then {} else { app_id } end) ]
+                    else [ (.contexts // [])[] | { context: . } ] end) }
+     end),
+  enforce_admins: true,
+  required_pull_request_reviews:
+    (if .required_pull_request_reviews == null then null
+     else .required_pull_request_reviews
+       | { dismiss_stale_reviews: (.dismiss_stale_reviews // false),
+           require_code_owner_reviews: (.require_code_owner_reviews // false),
+           required_approving_review_count: (.required_approving_review_count // 0),
+           require_last_push_approval: (.require_last_push_approval // false) }
+         + ([ .dismissal_restrictions // empty | nonempty_actors | { dismissal_restrictions: . } ] | add // {})
+         + ([ .bypass_pull_request_allowances // empty | nonempty_actors | { bypass_pull_request_allowances: . } ] | add // {})
+     end),
+  restrictions: (if .restrictions == null then null else (.restrictions | actors) end),
+  required_linear_history: flag("required_linear_history"),
+  allow_force_pushes: false,
+  allow_deletions: false,
+  block_creations: flag("block_creations"),
+  required_conversation_resolution: flag("required_conversation_resolution"),
+  lock_branch: flag("lock_branch"),
+  allow_fork_syncing: flag("allow_fork_syncing")
+}'
+
+readonly PROTECTION_COMPLIANT_JQ='
+  (.enforce_admins.enabled == true) and
+  (.allow_force_pushes.enabled == false) and
+  (.allow_deletions.enabled == false)'
+
+harden_branch_protection() {
+    ((R_HAS_BRANCH)) || return 0
+    local path="repos/$R/branches/$R_BRANCH_ENC/protection" existing body
+    if api GET "$path"; then
+        existing=$API_BODY
+    elif [[ $API_STATUS == 404 ]]; then
+        existing='{}'
+    elif plan_limited; then
+        notice "branch protection not available for this repository: $API_MSG"
+        return 0
+    else
+        fail "read branch protection: $(api_err)"
+        return 0
+    fi
+    if jq -e "$PROTECTION_COMPLIANT_JQ" <<<"$existing" >/dev/null; then
+        ok "branch protection on '$R_BRANCH' already compliant"
+        return 0
+    fi
+    if ! body=$(jq -c "$PROTECTION_JQ" <<<"$existing"); then
+        fail "could not build branch protection body from existing settings; nothing changed"
+        return 0
+    fi
+    if ! api PUT "$path" "$body"; then
+        if plan_limited; then
+            notice "branch protection not available for this repository: $API_MSG"
+        else
+            fail "apply branch protection: $(api_err)"
+        fi
+        return 0
+    fi
+    if ((!DRY_RUN)) && ! jq -e "$PROTECTION_COMPLIANT_JQ" <<<"$API_BODY" >/dev/null; then
+        fail "branch protection accepted but not in effect on '$R_BRANCH'"
+        return 0
+    fi
+    ok "branch protection applied to '$R_BRANCH' (existing rules preserved)"
+}
+
+# ---------------------------------------------------------------------------
+# Baseline: secret scanning
+# ---------------------------------------------------------------------------
+
+# sa_status KEY — print security_and_analysis.KEY.status from R_JSON ("absent" if missing).
+sa_status() { jq -r --arg k "$1" '.security_and_analysis[$k].status // "absent"' <<<"$R_JSON"; }
+
+# enable_sa KEY REQUIRED — enable one security_and_analysis feature and verify it took effect.
+# Features are PATCHed one at a time so an unsupported one cannot block the others, and the
+# response is checked because GitHub can return 200 while ignoring an unsupported field.
+enable_sa() {
+    local key=$1 required=$2 status body
+    status=$(sa_status "$key")
+    if [[ $status == enabled ]]; then
+        ok "$key already enabled"
+        return 0
+    fi
+    if [[ $status == absent ]]; then
+        notice "$key not offered for this repository"
+        return 0
+    fi
+    body=$(jq -nc --arg k "$key" '{security_and_analysis: {($k): {status: "enabled"}}}')
+    if ! api PATCH "repos/$R" "$body"; then
+        if ((required)) && ! plan_limited; then
+            fail "enable $key: $(api_err)"
+        else
+            notice "$key not enabled: $API_MSG"
+        fi
+        return 0
+    fi
+    if ((DRY_RUN)); then
+        return 0
+    fi
+    R_JSON=$API_BODY
+    status=$(sa_status "$key")
+    if [[ $status == enabled ]]; then
+        ok "$key enabled"
+    elif ((required)); then
+        fail "$key request accepted but status is still '$status'"
+    else
+        notice "$key request accepted but status is still '$status' (not supported for this repository)"
+    fi
+}
+
+harden_secret_scanning() {
+    enable_sa secret_scanning 1
+    enable_sa secret_scanning_push_protection 1
+    enable_sa secret_scanning_validity_checks 0
+    enable_sa secret_scanning_non_provider_patterns 0
+}
+
+# ---------------------------------------------------------------------------
+# Baseline: private vulnerability reporting
+# ---------------------------------------------------------------------------
+harden_pvr() {
+    if [[ $R_PRIVATE == true ]]; then
+        info "private vulnerability reporting applies to public repositories only, skipped"
+        return 0
+    fi
+    if ! api GET "repos/$R/private-vulnerability-reporting"; then
+        fail "read private vulnerability reporting: $(api_err)"
+        return 0
+    fi
+    if [[ $(jq -r '.enabled // false' <<<"$API_BODY") == true ]]; then
+        ok "private vulnerability reporting already enabled"
+        return 0
+    fi
+    if api PUT "repos/$R/private-vulnerability-reporting"; then
+        ok "private vulnerability reporting enabled"
+    else
+        fail "enable private vulnerability reporting: $(api_err)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Opt-in: Dependabot
+# ---------------------------------------------------------------------------
+harden_dependabot() {
+    # Alerts first: security updates cannot be enabled while alerts are off.
+    if api GET "repos/$R/vulnerability-alerts"; then
+        ok "Dependabot alerts already enabled"
+    elif [[ $API_STATUS == 404 ]]; then
+        if api PUT "repos/$R/vulnerability-alerts"; then
+            ok "Dependabot alerts enabled"
+        else
+            fail "enable Dependabot alerts: $(api_err)"
+            return 0
         fi
     else
-        echo "  ℹ dependabot.yml already exists."
+        fail "read Dependabot alerts: $(api_err)"
+        return 0
     fi
 
-    if [[ "$repo_fail" -eq 0 ]]; then
-        echo "✓ Security hardened successfully."
-        success_count=$((success_count + 1))
+    if ! api GET "repos/$R/automated-security-fixes"; then
+        fail "read Dependabot security updates: $(api_err)"
+    elif [[ $(jq -r '.enabled // false' <<<"$API_BODY") == true ]]; then
+        ok "Dependabot security updates already enabled"
+    elif api PUT "repos/$R/automated-security-fixes"; then
+        ok "Dependabot security updates enabled"
     else
-        fail_count=$((fail_count + 1))
+        fail "enable Dependabot security updates: $(api_err)"
     fi
 
-done <<< "$(gh repo list --limit 1000 --no-archived --json nameWithOwner --jq '.[].nameWithOwner')"
+    harden_dependabot_config
+}
 
-echo "=========================================="
-echo "Finished Hardening."
-echo "Successfully protected: $success_count"
-echo "Failed/Skipped: $fail_count"
-echo "=========================================="
+# harden_dependabot_config — commit .github/dependabot.yml for the github-actions ecosystem when
+# the repository has workflows and no Dependabot config. Never overwrites: any lookup error other
+# than 404 aborts, and a "file exists" rejection on create is re-checked rather than retried.
+harden_dependabot_config() {
+    ((R_HAS_BRANCH)) || return 0
+    local ref="?ref=$R_BRANCH_ENC" f body put_status put_msg
+    for f in .github/dependabot.yml .github/dependabot.yaml; do
+        if api GET "repos/$R/contents/$f$ref"; then
+            ok "$f already present"
+            return 0
+        elif [[ $API_STATUS != 404 ]]; then
+            fail "check $f: $(api_err); not creating it"
+            return 0
+        fi
+    done
+    if ! api GET "repos/$R/contents/.github/workflows$ref"; then
+        if [[ $API_STATUS == 404 ]]; then
+            info "no .github/workflows on '$R_BRANCH'; dependabot.yml not needed"
+        else
+            fail "check .github/workflows: $(api_err)"
+        fi
+        return 0
+    fi
+    body=$(jq -nc --arg c "$DEPENDABOT_YML_B64" --arg b "$R_BRANCH" \
+        '{message: "ci: add Dependabot config for GitHub Actions", content: $c, branch: $b}')
+    if api PUT "repos/$R/contents/.github/dependabot.yml" "$body"; then
+        ok "committed .github/dependabot.yml to '$R_BRANCH'"
+        return 0
+    fi
+    put_status=$API_STATUS put_msg=$API_MSG
+    # A lost response from an earlier attempt leaves the file in place and the retry is rejected
+    # (no sha supplied); confirm instead of reporting a false failure or committing twice.
+    if [[ $put_status =~ ^(409|422)$ ]] && api GET "repos/$R/contents/.github/dependabot.yml$ref"; then
+        ok ".github/dependabot.yml already present"
+        return 0
+    fi
+    fail "commit .github/dependabot.yml: HTTP $put_status: $put_msg"
+}
+
+# ---------------------------------------------------------------------------
+# Opt-in: CodeQL default setup
+# ---------------------------------------------------------------------------
+# harden_codeql — enable CodeQL default setup only when CodeQL is not already running. An existing
+# default setup (any query suite/languages) or an advanced-setup workflow is left exactly as is.
+harden_codeql() {
+    if ! api GET "repos/$R/code-scanning/default-setup"; then
+        if plan_limited; then
+            notice "CodeQL not available for this repository: $API_MSG"
+        else
+            fail "read CodeQL default setup: $(api_err)"
+        fi
+        return 0
+    fi
+    if [[ $(jq -r '.state // ""' <<<"$API_BODY") == configured ]]; then
+        ok "CodeQL default setup already enabled (suite: $(jq -r '.query_suite // "?"' <<<"$API_BODY")); left unchanged"
+        return 0
+    fi
+    # Default setup is off; an advanced setup (codeql workflow) still counts as "already on".
+    if api GET "repos/$R/code-scanning/analyses?tool_name=CodeQL&per_page=1" &&
+        [[ $(jq -r 'if type == "array" then length else 0 end' <<<"$API_BODY") -gt 0 ]]; then
+        ok "CodeQL already running via advanced setup (workflow); left unchanged"
+        return 0
+    fi
+    if api PATCH "repos/$R/code-scanning/default-setup" '{"state":"configured","query_suite":"extended"}'; then
+        ok "CodeQL default setup configured (first analysis runs asynchronously)"
+    elif [[ $API_STATUS =~ ^(409|422)$ && ${API_MSG,,} =~ advanced|language|not\ supported|no\ .*(code|source) ]]; then
+        info "CodeQL default setup skipped: $API_MSG"
+    elif plan_limited; then
+        notice "CodeQL not available for this repository: $API_MSG"
+    else
+        fail "configure CodeQL default setup: $(api_err)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Opt-in: GitHub Actions
+# ---------------------------------------------------------------------------
+harden_actions() {
+    local wf='{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
+    if ! api GET "repos/$R/actions/permissions/workflow"; then
+        fail "read Actions workflow permissions: $(api_err)"
+    elif jq -e '.default_workflow_permissions == "read" and .can_approve_pull_request_reviews == false' \
+        <<<"$API_BODY" >/dev/null; then
+        ok "Actions GITHUB_TOKEN already read-only by default"
+    elif api PUT "repos/$R/actions/permissions/workflow" "$wf"; then
+        ok "Actions GITHUB_TOKEN set to read-only by default; Actions cannot approve PRs"
+    elif [[ $API_STATUS == 409 ]]; then
+        notice "Actions workflow permissions locked by organization policy"
+    else
+        fail "set Actions workflow permissions: $(api_err)"
+    fi
+
+    if [[ $R_PRIVATE == true ]]; then
+        info "fork PR approval policy is managed separately for private repositories, skipped"
+        return 0
+    fi
+    local fp='{"approval_policy":"all_external_contributors"}'
+    if ! api GET "repos/$R/actions/permissions/fork-pr-contributor-approval"; then
+        fail "read fork PR approval policy: $(api_err)"
+    elif [[ $(jq -r '.approval_policy // ""' <<<"$API_BODY") == all_external_contributors ]]; then
+        ok "fork PR workflows already need approval for all external contributors"
+    elif api PUT "repos/$R/actions/permissions/fork-pr-contributor-approval" "$fp"; then
+        ok "fork PR workflows now need approval for all external contributors"
+    else
+        fail "set fork PR approval policy: $(api_err)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+# harden_repo — run every enabled step for $R. Runs in a subshell; exit code is the outcome:
+# 0 compliant, 2 compliant with notices, 1 failed, 3 skipped.
+harden_repo() {
+    REPO_RC=0
+    local rc=0
+    load_repo || rc=$?
+    ((rc == 0)) || exit "$rc"
+    # Dependabot config is committed before protection is (re)applied so a preserved
+    # "require pull request" rule is the only thing that can block it.
+    ((DO_DEPENDABOT)) && harden_dependabot
+    harden_branch_protection
+    harden_secret_scanning
+    harden_pvr
+    ((DO_CODEQL)) && harden_codeql
+    ((DO_ACTIONS)) && harden_actions
+    exit "$REPO_RC"
+}
+
+# list_repos — fill REPOS from gh repo list, failing loudly instead of hardening nothing.
+list_repos() {
+    local out attempt
+    local -a cmd=(gh repo list)
+    [[ -z $OWNER ]] || cmd+=("$OWNER")
+    cmd+=(--limit "$LIST_LIMIT" --no-archived --json nameWithOwner --jq '.[].nameWithOwner')
+    for attempt in 1 2 3; do
+        if out=$("${cmd[@]}" 2>"$ERR_FILE"); then
+            break
+        fi
+        ((attempt < 3)) || die "listing repositories failed: $(tr '\n' ' ' <"$ERR_FILE")"
+        sleep $((attempt * 5))
+    done
+    mapfile -t REPOS < <(grep -v '^[[:space:]]*$' <<<"$out" || true)
+    if ((${#REPOS[@]} >= LIST_LIMIT)); then
+        echo "⚠ WARNING: repository list hit the ${LIST_LIMIT} limit; some repositories were not processed." >&2
+    fi
+}
+
+main() {
+    if ! api GET user; then
+        die "GitHub CLI not authenticated or API unreachable: $(api_err) (run: gh auth login)"
+    fi
+    echo "Authenticated as $(jq -r '.login // "?"' <<<"$API_BODY")"
+    local features="baseline"
+    ((DO_DEPENDABOT)) && features+=" +dependabot"
+    ((DO_CODEQL)) && features+=" +codeql"
+    ((DO_ACTIONS)) && features+=" +actions"
+    echo "Features: $features$( ((DRY_RUN)) && echo ' (dry run)' || true)"
+
+    if ((${#REPOS[@]} == 0)); then
+        list_repos
+    fi
+    if ((${#REPOS[@]} == 0)); then
+        echo "No repositories to process."
+        return 0
+    fi
+    # De-duplicate while keeping order.
+    mapfile -t REPOS < <(printf '%s\n' "${REPOS[@]}" | awk '!seen[$0]++')
+
+    local rc
+    for R in "${REPOS[@]}"; do
+        CURRENT_REPO=$R
+        echo "--- $R ---"
+        set +e
+        (
+            set -e
+            harden_repo
+        )
+        rc=$?
+        set -e
+        ((rc != 130)) || { INTERRUPTED=1; exit 130; }
+        case $rc in
+            0) n_ok=$((n_ok + 1)) ;;
+            2) n_notice=$((n_notice + 1)) ;;
+            3) n_skip=$((n_skip + 1)) ;;
+            *)
+                ((rc == 1)) || echo "  ✗ internal error (exit $rc)"
+                n_fail=$((n_fail + 1))
+                FAILED_REPOS+=("$R")
+                ;;
+        esac
+    done
+    CURRENT_REPO=""
+    ((n_fail == 0)) || return 1
+}
+
+main
