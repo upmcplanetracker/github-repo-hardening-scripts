@@ -416,15 +416,17 @@ enable_sa() {
         return 0
     fi
     if [[ $status == absent ]]; then
-        notice "$key not offered for this repository"
+        if ((required)); then notice "$key not offered for this repository"; else info "$key not offered for this repository (optional)"; fi
         return 0
     fi
     body=$(jq -nc --arg k "$key" '{security_and_analysis: {($k): {status: "enabled"}}}')
     if ! api PATCH "repos/$R" "$body"; then
         if ((required)) && ! plan_limited; then
             fail "enable $key: $(api_err)"
-        else
+        elif ((required)); then
             notice "$key not enabled: $API_MSG"
+        else
+            info "$key not enabled (optional): $API_MSG"
         fi
         return 0
     fi
@@ -438,7 +440,7 @@ enable_sa() {
     elif ((required)); then
         fail "$key request accepted but status is still '$status'"
     else
-        notice "$key request accepted but status is still '$status' (not supported for this repository)"
+        info "$key not available for this repository (optional; GitHub left it '$status')"
     fi
 }
 
