@@ -25,3 +25,7 @@ Dependabot and CodeQL
 * **With** the flag, anything already on is skipped. Your existing `dependabot.yml` and CodeQL setup (query suite, languages, or your own CodeQL workflow) are left as they are. Only features that are off get turned on.
 
 Options, the full list of what each step does, exit codes and troubleshooting: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository. No thanks needed: I'm not doing this for attention.
