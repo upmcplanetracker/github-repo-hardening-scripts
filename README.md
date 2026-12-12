@@ -28,4 +28,4 @@ Options, the full list of what each step does, exit codes and troubleshooting: [
 
 ## Hobby project
 
-I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository.
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository. No thanks needed: I'm not doing this for attention.
