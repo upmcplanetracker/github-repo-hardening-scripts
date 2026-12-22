@@ -6,7 +6,8 @@
 # Repeated METHOD+PATH lines are served in order (the last one repeats). STATUS 000 simulates
 # a transport failure. Unmatched requests get 404. Every call is appended to $FAKE_GH_DIR/calls
 # as "METHOD PATH BODY". `gh repo list` prints $FAKE_GH_DIR/repo_list, or fails if
-# $FAKE_GH_DIR/repo_list_fail exists.
+# $FAKE_GH_DIR/repo_list_fail exists. $FAKE_GH_DIR/headers holds extra headers for error responses.
+# Like the real gh, output is coloured (unparseable) when GH_FORCE_TTY is set.
 set -euo pipefail
 d=${FAKE_GH_DIR:?FAKE_GH_DIR not set}
 
@@ -36,7 +37,8 @@ body=""
 if ((input)); then body=$(cat); fi
 printf '%s %s %s\n' "$method" "$path" "$body" >>"$d/calls"
 if [[ -e $d/hang && $(cat "$d/hang") == "$method $path" ]]; then
-    command -p sleep 30 # real sleep (PATH shim bypassed); used by the interrupt test
+    # Real sleep (PATH shim bypassed). exec: like the real gh, one process that dies when killed.
+    PATH=/usr/bin:/bin exec sleep 30
 fi
 
 key=$(printf '%s %s' "$method" "$path" | md5sum | cut -c1-16)
@@ -58,6 +60,8 @@ if [[ $status == 000 ]]; then
 fi
 printf 'HTTP/2.0 %s X\r\nContent-Type: application/json\r\n' "$status"
 [[ $status != 429 ]] || printf 'Retry-After: 1\r\n'
+if ((status >= 400)) && [[ -e $d/headers ]]; then sed 's/$/\r/' "$d/headers"; fi
+[[ -z ${GH_FORCE_TTY-} || -z $resp ]] || resp=$'\e[1;37m'$resp$'\e[m'
 printf '\r\n%s' "$resp"
 if ((status >= 400)); then
     echo "gh: $(jq -r '.message // "error"' <<<"$resp" 2>/dev/null) (HTTP $status)" >&2
