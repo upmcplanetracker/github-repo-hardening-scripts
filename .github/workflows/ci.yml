@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]   # jq 1.6 and 1.7: they differ in exit codes
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tool versions
+        run: |
+          bash --version | head -n 1
+          jq --version
+          shellcheck --version
+      - name: ShellCheck
+        run: shellcheck -x harden-github tests/run-tests.sh tests/fake-gh
+      - name: Tests (offline)
+        run: tests/run-tests.sh

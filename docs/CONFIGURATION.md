@@ -8,6 +8,7 @@ Requirements
 * `gh` authenticated as a user with **admin** rights on the target repositories
   (`gh auth login --scopes repo,security_events`). `GH_TOKEN` / `GH_HOST` work as usual for `gh`.
   The script checks this at startup by calling the API, not with `gh auth status`.
+* Optional: GNU `timeout` (coreutils). Without it, a hung API call is not cut off.
 
 Options
 -------
@@ -15,7 +16,7 @@ Options
 | Option | Effect |
 |---|---|
 | *(none)* | Every non-archived repository owned by the authenticated user, baseline only |
-| `--owner NAME` | Every non-archived repository of user or organization `NAME` |
+| `--owner NAME` | Every non-archived repository of user or organization `NAME`. An empty `NAME` is an error, not "all of mine" |
 | `--repo OWNER/NAME` | Only this repository. Repeat it for more than one. Cannot be combined with `--owner` |
 | `--skip-forks` | Leave forked repositories alone |
 | `--dependabot` | Dependabot alerts, security updates and `.github/dependabot.yml` (see below) |
@@ -32,6 +33,9 @@ Baseline (always applied)
    The current protection is read first. The script keeps everything that is already set (required
    reviews, status checks, push restrictions, linear history, conversation resolution, lock and fork
    sync) and changes only those three settings. If they are already set, it sends no request at all.
+   If only `enforce_admins` is missing, it uses that setting's own endpoint and resends nothing else.
+   Otherwise it reads the rules back afterwards. If any other rule changed, the repository is
+   reported as failed and the rules before and after are printed.
 2. **Secret scanning**: `secret_scanning`, then `secret_scanning_push_protection`. Each one is enabled
    in its own request, and the response is checked to confirm it took effect.
    `secret_scanning_validity_checks` and `secret_scanning_non_provider_patterns` are also tried. If
@@ -73,7 +77,9 @@ Opt-in features are **never disabled or rewritten**:
 ### `--codeql`
 
 * If default setup is already `configured`, it is left alone, whatever its query suite and languages.
-* If a CodeQL workflow (advanced setup) has already uploaded analyses, it is left alone.
+* If CodeQL has already uploaded analyses, or `.github/workflows` has a CodeQL workflow (advanced
+  setup), it is left alone. If either lookup fails, default setup is not enabled, because GitHub
+  would switch the workflow off.
 * Otherwise the script enables default setup with the `extended` suite. The first analysis runs
   asynchronously, so check the repository's Security tab.
 * Repositories with no supported languages are reported as `ℹ skipped`, not as failures.
@@ -90,16 +96,22 @@ Opt-in features are **never disabled or rewritten**:
 Reliability
 -----------
 
-* **Retries:** transport errors, HTTP 429, 5xx and 403 rate-limit responses are retried up to 3
-  times. Each wait follows `Retry-After` or `X-RateLimit-Reset`, capped at 300 seconds per wait.
-  Any longer wait is reported as a failure.
+* **Retries:** transport errors, calls with no complete answer in 60 seconds, cut-off or invalid
+  responses, HTTP 429, 5xx and 403 rate-limit responses are retried up to 3 times. Each wait follows
+  `Retry-After` or `X-RateLimit-Reset` (measured against GitHub's clock, not yours).
+* **Early stop:** if GitHub rejects the credentials mid-run, or asks for a wait over 300 seconds, the
+  run stops. The summary shows how many repositories were not completed.
+* **Confirmed writes:** settings are read back after they are written. CodeQL is the exception,
+  because its setup finishes later.
+* **Unclear answers:** data that is malformed or unexpected fails that step. It is never read as
+  "not set up yet".
 * **Idempotence:** every write is preceded by a read, so a re-run changes nothing on a compliant
   repository. If the response to a file commit was lost, the retry detects the existing file and
   does not commit it twice.
 * **Isolation:** each repository runs in its own subshell. Unexpected API data or an internal
   error fails only that repository, and the run continues with the next one.
-* **Interruption:** Ctrl-C or SIGTERM prints the summary, names the repository that was in
-  progress, and exits with code 130. Settings applied before the interruption stay applied, and
+* **Interruption:** Ctrl-C, SIGTERM or SIGHUP stops at once, prints the summary, names the
+  repository that was in progress, and exits with code 130. Settings applied before the interruption stay applied, and
   re-running is safe.
 * **Listing:** if listing your repositories fails, the script stops with exit code 2. It no longer
   reports "0 hardened" as a success. A warning is printed if the 5000-repository listing limit is
@@ -110,14 +122,14 @@ Reliability
 Output and exit codes
 ---------------------
 
-Each step prints `✓` (compliant or changed), `ℹ` (not applicable), `⚠` (notice: the feature is not
+Each step prints `✓` (compliant or changed), `→` (dry run: would change), `ℹ` (not applicable), `⚠` (notice: the feature is not
 available for this repository or plan) or `✗` (failure, followed by the HTTP status and GitHub's
 message).
 
 | Code | Meaning |
 |---|---|
 | 0 | Every repository is compliant, or compliant with notices |
-| 1 | One or more repositories failed. They are listed in the summary |
+| 1 | One or more repositories failed (listed in the summary) or were not processed |
 | 2 | Usage error, missing dependency, authentication failure or listing failure |
 | 130 | Interrupted |
 
@@ -134,4 +146,4 @@ Development
     tests/run-tests.sh                                   # offline tests, uses tests/fake-gh
     shellcheck -x harden-github tests/run-tests.sh tests/fake-gh
 
-CI runs both on every push and pull request.
+CI runs both on every pull request and every push to `main`.

@@ -10,9 +10,9 @@ It is safe to re-run: every setting is read before it is written, existing branc
 Quick start
 -----------
 
-    sudo apt install gh jq
+    sudo apt install gh jq curl
     gh auth login --scopes repo,security_events
-    wget https://raw.githubusercontent.com/upmcplanetracker/github-repo-hardening-scripts/main/harden-github
+    curl -fsSLo harden-github https://raw.githubusercontent.com/upmcplanetracker/github-repo-hardening-scripts/main/harden-github
     chmod +x harden-github
     ./harden-github --dry-run            # show what would change
     ./harden-github                      # baseline only
