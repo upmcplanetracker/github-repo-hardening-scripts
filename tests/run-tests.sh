@@ -7,6 +7,8 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SCRIPT="$ROOT/harden-github"
 PASS=0 FAIL=0
 T="" OUT="" RC=0
+# Minimal protection response that satisfies the baseline.
+COMPLIANT='{"enforce_admins":{"enabled":true},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}'
 
 # setup — fresh fixture dir with gh + sleep shims on PATH and a compliant public repo o/r.
 setup() {
@@ -22,7 +24,7 @@ setup() {
     route GET repos/o/r 200 "$(repo_json)"
     route GET repos/o/r/branches/main 200 '{"name":"main"}'
     route GET repos/o/r/branches/main/protection 200 \
-        '{"enforce_admins":{"enabled":true},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}'
+        "$COMPLIANT"
     route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
     route GET repos/o/r/vulnerability-alerts 204 ''
     route GET repos/o/r/automated-security-fixes 200 '{"enabled":true,"paused":false}'
@@ -39,7 +41,7 @@ teardown() { rm -rf "$T"; }
 # repo_json [JQ_UPDATE] — repository metadata for o/r, optionally modified by a jq expression.
 repo_json() {
     jq -c "${1:-.}" <<'EOF'
-{"archived":false,"fork":false,"private":false,"default_branch":"main","permissions":{"admin":true},
+{"full_name":"o/r","owner":{"type":"User"},"archived":false,"fork":false,"private":false,"default_branch":"main","permissions":{"admin":true},
  "security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"},
  "secret_scanning_validity_checks":{"status":"enabled"},"secret_scanning_non_provider_patterns":{"status":"enabled"},
  "dependabot_security_updates":{"status":"disabled"}}}
@@ -113,8 +115,11 @@ route GET repos/o/r/branches/main/protection 200 "$(jq -c . <<<'{
  "required_linear_history":{"enabled":true},"allow_force_pushes":{"enabled":true},
  "allow_deletions":{"enabled":false},"required_conversation_resolution":{"enabled":true},
  "lock_branch":{"enabled":false},"required_signatures":{"enabled":true}}')"
+before=$(awk -F'\t' '$2 ~ /protection$/ { print $4 }' "$T/routes")
+seq_route GET repos/o/r/branches/main/protection 200 \
+    "$(jq -c '.enforce_admins.enabled = true | .allow_force_pushes.enabled = false' <<<"$before")"
 route PUT repos/o/r/branches/main/protection 200 \
-    '{"enforce_admins":{"enabled":true},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}'
+    "$COMPLIANT"
 run
 b=$(body_of PUT repos/o/r/branches/main/protection)
 check "exit 0" test "$RC" -eq 0
@@ -129,8 +134,9 @@ teardown
 TEST="unprotected branch gets baseline"
 setup
 route GET repos/o/r/branches/main/protection 404 '{"message":"Branch not protected"}'
+seq_route GET repos/o/r/branches/main/protection 200 "$COMPLIANT"
 route PUT repos/o/r/branches/main/protection 200 \
-    '{"enforce_admins":{"enabled":true},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}'
+    "$COMPLIANT"
 run
 b=$(body_of PUT repos/o/r/branches/main/protection)
 check "exit 0" test "$RC" -eq 0
@@ -140,7 +146,8 @@ teardown
 TEST="protection PUT accepted but not in effect is a failure"
 setup
 route GET repos/o/r/branches/main/protection 404 '{"message":"Branch not protected"}'
-route PUT repos/o/r/branches/main/protection 200 '{"enforce_admins":{"enabled":false}}'
+seq_route GET repos/o/r/branches/main/protection 200 "$(jq -c '.enforce_admins.enabled = false' <<<"$COMPLIANT")"
+route PUT repos/o/r/branches/main/protection 200 "$COMPLIANT"
 run
 check "exit 1" test "$RC" -eq 1
 check "reported" grep -q "accepted but not in effect" <<<"$OUT"
@@ -192,8 +199,10 @@ teardown
 TEST="dependabot alerts enabled before security updates"
 setup
 route GET repos/o/r/vulnerability-alerts 404 '{"message":"Vulnerability alerts are disabled."}'
+seq_route GET repos/o/r/vulnerability-alerts 204 ''
 route PUT repos/o/r/vulnerability-alerts 204 ''
-route GET repos/o/r/automated-security-fixes 200 '{"enabled":false,"paused":false}'
+route GET repos/o/r/automated-security-fixes 404 '{"message":"Not Found"}'
+seq_route GET repos/o/r/automated-security-fixes 200 '{"enabled":true,"paused":false}'
 route PUT repos/o/r/automated-security-fixes 204 ''
 run --dependabot
 check "exit 0" test "$RC" -eq 0
@@ -222,8 +231,10 @@ teardown
 TEST="actions hardening"
 setup
 route GET repos/o/r/actions/permissions/workflow 200 '{"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}'
+seq_route GET repos/o/r/actions/permissions/workflow 200 '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
 route PUT repos/o/r/actions/permissions/workflow 204 ''
 route GET repos/o/r/actions/permissions/fork-pr-contributor-approval 200 '{"approval_policy":"first_time_contributors"}'
+seq_route GET repos/o/r/actions/permissions/fork-pr-contributor-approval 200 '{"approval_policy":"all_external_contributors"}'
 route PUT repos/o/r/actions/permissions/fork-pr-contributor-approval 204 ''
 run --actions
 check "exit 0" test "$RC" -eq 0
@@ -240,7 +251,7 @@ seq_route PATCH repos/o/r 200 "$(repo_json)"
 run
 check "exit 0" test "$RC" -eq 0
 check "3 attempts" test "$(calls_matching '^PATCH repos/o/r ')" -eq 3
-check "backed off" test "$(wc -l <"$T/sleeps")" -eq 2
+check "backed off, at least a minute for the secondary limit" test "$(tr '\n' ' ' <"$T/sleeps")" = "2 120 "
 teardown
 
 TEST="silently ignored PATCH is caught"
@@ -273,13 +284,16 @@ run --dry-run --all
 check "exit 0" test "$RC" -eq 0
 check "no writes" test -z "$(writes)"
 check "planned writes printed" grep -q "\[dry-run\] PUT repos/o/r/branches/main/protection" <<<"$OUT"
+check "not reported as compliant" grep -q "Compliant:                 0" <<<"$OUT"
+check "counted as outstanding" grep -q "Would change:              1" <<<"$OUT"
+check "no step claims to be done" test "$(grep -c "✓ .*applied\|✓ Dependabot alerts enabled" <<<"$OUT")" -eq 0
 teardown
 
 TEST="archived and forks skipped"
 setup
 printf 'o/r\no/f\n' >"$T/repo_list"
 route GET repos/o/r 200 "$(repo_json '.archived=true')"
-route GET repos/o/f 200 "$(repo_json '.fork=true')"
+route GET repos/o/f 200 "$(repo_json '.fork=true | .full_name="o/f"')"
 run --skip-forks
 check "exit 0" test "$RC" -eq 0
 check "2 skipped" grep -q "Skipped:                   2" <<<"$OUT"
@@ -309,23 +323,274 @@ setup
 route GET repos/o/r 200 "$(repo_json '.default_branch="rel/1#x"')"
 route GET 'repos/o/r/branches/rel%2F1%23x' 200 '{}'
 route GET 'repos/o/r/branches/rel%2F1%23x/protection' 200 \
-    '{"enforce_admins":{"enabled":true},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}'
+    "$COMPLIANT"
 run
 check "exit 0" test "$RC" -eq 0
 teardown
 
-TEST="SIGTERM prints summary and exits 130"
+# interrupt SIGNAL TARGET — run with PVR hanging, send SIGNAL to the script ("pid": the process
+# only, as `kill` or podman stop does; "group": the whole group), record RC, OUT and TOOK.
+interrupt() {
+    local pid sent
+    echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"
+    # Background jobs start with SIGINT ignored, which bash cannot trap; restore the default.
+    PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" setsid env --default-signal=INT "$SCRIPT" >"$T/out" 2>&1 &
+    pid=$!
+    for _ in $(seq 100); do grep -q private-vulnerability "$T/calls" && break; command -p sleep 0.1; done
+    sent=$SECONDS
+    if [[ $2 == group ]]; then kill -"$1" -- "-$pid"; else kill -"$1" "$pid"; fi
+    wait "$pid"; RC=$?
+    TOOK=$((SECONDS - sent))
+    OUT=$(cat "$T/out")
+}
+
+for how in "TERM group" "TERM pid" "HUP pid" "INT pid"; do
+    TEST="interrupt: SIG$how"
+    setup
+    printf 'o/r\no/later\n' >"$T/repo_list"
+    # shellcheck disable=SC2086  # two words on purpose
+    interrupt $how
+    check "exit 130" test "$RC" -eq 130
+    check "stops at once instead of finishing the repository" test "$TOOK" -lt 10
+    check "summary says interrupted" grep -q "INTERRUPTED while processing: o/r" <<<"$OUT"
+    check "unprocessed repositories counted" grep -q "Not completed:             2" <<<"$OUT"
+    check "temp dir removed" test -z "$(find "$T" -maxdepth 1 -name 'harden-github.*')"
+    teardown
+done
+
+# --- Ambiguous reads must never lead to a write -----------------------------------------------
+TEST="malformed protection data is not read as 'unprotected'"
+for body in '{}' '[]' '{"message":"ok"}' '{"enforce_admins":{"enabled":fal'; do
+    setup
+    route GET repos/o/r/branches/main/protection 200 "$body"
+    run
+    check "exit 1 for $body" test "$RC" -eq 1
+    check "no writes for $body" test -z "$(writes)"
+    teardown
+done
+
+TEST="protection 404 other than 'not protected' is not read as 'unprotected'"
 setup
-echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"
-PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" setsid "$SCRIPT" >"$T/out" 2>&1 &
-pid=$!
-for _ in $(seq 50); do grep -q private-vulnerability "$T/calls" && break; command -p sleep 0.1; done
-kill -TERM -- "-$pid"
-wait "$pid"; RC=$?
-OUT=$(cat "$T/out")
-check "exit 130" test "$RC" -eq 130
-check "summary says interrupted" grep -q "INTERRUPTED while processing: o/r" <<<"$OUT"
+route GET repos/o/r/branches/main/protection 404 '{"message":"Not Found"}'
+run
+check "exit 1" test "$RC" -eq 1
+check "no writes" test -z "$(writes)"
 teardown
+
+TEST="only admin enforcement missing: no full protection PUT"
+setup
+route GET repos/o/r/branches/main/protection 200 "$(jq -c '.enforce_admins.enabled = false' <<<"$COMPLIANT")"
+seq_route GET repos/o/r/branches/main/protection 200 "$COMPLIANT"
+route POST repos/o/r/branches/main/protection/enforce_admins 200 '{"enabled":true}'
+run
+check "exit 0" test "$RC" -eq 0
+check "single narrow write" test "$(writes)" = "POST repos/o/r/branches/main/protection/enforce_admins "
+teardown
+
+TEST="checks open to any app are sent as app_id -1"
+setup
+loose=$(jq -c '.allow_force_pushes.enabled = true
+    | .required_status_checks = {"strict":true,"checks":[{"context":"ci","app_id":null}]}' <<<"$COMPLIANT")
+route GET repos/o/r/branches/main/protection 200 "$loose"
+seq_route GET repos/o/r/branches/main/protection 200 "$(jq -c '.allow_force_pushes.enabled = false' <<<"$loose")"
+route PUT repos/o/r/branches/main/protection 200 '{}'
+run
+check "exit 0" test "$RC" -eq 0
+check "app_id -1" jq -e '.required_status_checks.checks == [{"context":"ci","app_id":-1}]' <<<"$(body_of PUT repos/o/r/branches/main/protection)"
+teardown
+
+TEST="a rule lost by the protection PUT is reported"
+setup
+route GET repos/o/r/branches/main/protection 200 "$loose"
+seq_route GET repos/o/r/branches/main/protection 200 "$COMPLIANT"
+route PUT repos/o/r/branches/main/protection 200 '{}'
+run
+check "exit 1" test "$RC" -eq 1
+check "says so" grep -q "changed more than intended" <<<"$OUT"
+check "prints the previous rules" grep -q 'before: .*"context":"ci"' <<<"$OUT"
+teardown
+
+TEST="organization repo keeps an empty dismissal list (admins only)"
+setup
+route GET repos/o/r 200 "$(repo_json '.owner.type="Organization"')"
+strict=$(jq -c '.allow_deletions.enabled = true | .required_pull_request_reviews =
+    {"required_approving_review_count":1,"dismissal_restrictions":{"users":[],"teams":[],"apps":[]}}' <<<"$COMPLIANT")
+route GET repos/o/r/branches/main/protection 200 "$strict"
+seq_route GET repos/o/r/branches/main/protection 200 "$(jq -c '.allow_deletions.enabled = false' <<<"$strict")"
+route PUT repos/o/r/branches/main/protection 200 '{}'
+run
+check "exit 0" test "$RC" -eq 0
+check "kept" jq -e '.required_pull_request_reviews.dismissal_restrictions == {"users":[],"teams":[],"apps":[]}' <<<"$(body_of PUT repos/o/r/branches/main/protection)"
+teardown
+
+TEST="CodeQL default setup is not enabled on doubt"
+setup
+route GET repos/o/r/code-scanning/default-setup 200 '{"state":"not-configured"}'
+route GET 'repos/o/r/code-scanning/analyses?tool_name=CodeQL&per_page=1' 500 '{"message":"Server Error"}'
+run --codeql
+check "analyses lookup failed: exit 1" test "$RC" -eq 1
+check "analyses lookup failed: no writes" test -z "$(writes)"
+teardown
+setup
+route GET repos/o/r/code-scanning/default-setup 200 '{"state":"conf'
+run --codeql
+check "truncated state: exit 1" test "$RC" -eq 1
+check "truncated state: no writes" test -z "$(writes)"
+teardown
+
+TEST="CodeQL workflow without any analyses yet is left alone"
+setup
+route GET repos/o/r/code-scanning/default-setup 200 '{"state":"not-configured"}'
+route GET 'repos/o/r/code-scanning/analyses?tool_name=CodeQL&per_page=1' 404 '{"message":"no analysis found"}'
+route GET 'repos/o/r/actions/workflows?per_page=100' 200 \
+    '{"total_count":1,"workflows":[{"name":"Scan","path":".github/workflows/codeql.yml"}]}'
+run --codeql
+check "exit 0" test "$RC" -eq 0
+check "no writes" test -z "$(writes)"
+teardown
+
+TEST="GitHub's own dynamic CodeQL entry is not an advanced setup"
+setup
+route GET repos/o/r/code-scanning/default-setup 200 '{"state":"not-configured"}'
+route GET 'repos/o/r/actions/workflows?per_page=100' 200 \
+    '{"total_count":1,"workflows":[{"name":"CodeQL","path":"dynamic/github-code-scanning/codeql"}]}'
+route PATCH repos/o/r/code-scanning/default-setup 202 '{"run_id":1}'
+run --codeql
+check "exit 0" test "$RC" -eq 0
+check "enabled" test "$(calls_matching '^PATCH repos/o/r/code-scanning')" -eq 1
+teardown
+
+# --- Partial responses, false success ----------------------------------------------------------
+TEST="truncated response is retried"
+setup
+route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":tr'
+seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
+run
+check "exit 0" test "$RC" -eq 0
+check "no writes" test -z "$(writes)"
+teardown
+
+TEST="write that never takes effect is a failure"
+setup
+route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
+route PUT repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
+run
+check "exit 1" test "$RC" -eq 1
+check "says so" grep -q "accepted but not in effect: private vulnerability" <<<"$OUT"
+teardown
+
+TEST="a crashing step is a failure whatever its exit code"
+for code in 2 3 4 5; do
+    setup
+    printf '#!/bin/sh\ncase "$*" in *security_and_analysis*status*absent*) exit %s ;; esac\nexec "%s" "$@"\n' \
+        "$code" "$(command -v jq)" >"$T/bin/jq"
+    chmod +x "$T/bin/jq"
+    run
+    check "exit 1 when jq exits $code" test "$RC" -eq 1
+    check "listed as failed when jq exits $code" grep -q "Failed:                    1" <<<"$OUT"
+    teardown
+done
+
+TEST="dependabot.yml committed although every response was lost"
+setup
+route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 404 '{"message":"Not Found"}'
+seq_route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 200 '{"name":"dependabot.yml"}'
+route GET 'repos/o/r/contents/.github/workflows?ref=main' 200 '[{"name":"ci.yml"}]'
+route PUT repos/o/r/contents/.github/dependabot.yml 000 ''
+run --dependabot
+check "exit 0" test "$RC" -eq 0
+teardown
+
+TEST="renamed repository is written under its new name"
+setup
+route GET repos/o/old 200 "$(repo_json)"
+route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
+seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
+route PUT repos/o/r/private-vulnerability-reporting 204 ''
+run --repo o/old
+check "exit 0" test "$RC" -eq 0
+check "new name used" test "$(writes)" = "PUT repos/o/r/private-vulnerability-reporting "
+teardown
+
+# --- Credentials, rate limits, clock -----------------------------------------------------------
+TEST="credentials rejected mid-run stops the run"
+setup
+printf 'o/r\no/b\no/c\n' >"$T/repo_list"
+route GET repos/o/r/private-vulnerability-reporting 401 '{"message":"Bad credentials"}'
+run
+check "exit 1" test "$RC" -eq 1
+check "later repositories not called" test "$(calls_matching 'repos/o/[bc]')" -eq 0
+check "remaining counted" grep -q "Not completed:             2" <<<"$OUT"
+teardown
+
+TEST="rate limit reset beyond the cap stops the run"
+setup
+printf 'o/r\no/b\n' >"$T/repo_list"
+printf 'X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1798765200\nDate: Fri, 01 Jan 2027 00:00:00 GMT\n' >"$T/headers"
+route GET repos/o/r/private-vulnerability-reporting 403 '{"message":"API rate limit exceeded for user ID 1."}'
+run
+check "exit 1" test "$RC" -eq 1
+check "one call, no retry" test "$(calls_matching 'private-vulnerability')" -eq 1
+check "next repository not called" test "$(calls_matching 'repos/o/b')" -eq 0
+teardown
+
+TEST="rate limit wait uses GitHub's clock, not the local one"
+setup
+printf 'X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 946684830\nDate: Sat, 01 Jan 2000 00:00:00 GMT\n' >"$T/headers"
+route GET repos/o/r/private-vulnerability-reporting 403 '{"message":"API rate limit exceeded for user ID 1."}'
+seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
+run
+check "exit 0" test "$RC" -eq 0
+check "31 s" test "$(cat "$T/sleeps")" = 31
+teardown
+
+# --- Environment and arguments -----------------------------------------------------------------
+TEST="empty --owner= does not fall back to the whole account"
+setup; run --owner=
+check "exit 2" test "$RC" -eq 2
+check "no calls" test ! -s "$T/calls"
+teardown
+
+TEST="conflicting --owner values are rejected"
+setup; run --owner a --owner b
+check "exit 2" test "$RC" -eq 2
+teardown
+
+TEST="repositories are de-duplicated case-insensitively"
+setup; run --repo o/r --repo O/R
+check "exit 0" test "$RC" -eq 0
+check "processed once" test "$(calls_matching '^GET repos/[oO]/[rR] ')" -eq 1
+teardown
+
+TEST="unexpected repository list entry aborts"
+setup; echo "null" >"$T/repo_list"; run
+check "exit 2" test "$RC" -eq 2
+teardown
+
+TEST="GH_FORCE_TTY does not break parsing"
+setup
+export GH_FORCE_TTY=1; run; unset GH_FORCE_TTY
+check "exit 0" test "$RC" -eq 0
+teardown
+
+TEST="unusable TMPDIR is a setup error"
+setup
+OUT=$(PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T/missing" "$SCRIPT" 2>&1); RC=$?
+check "exit 2" test "$RC" -eq 2
+teardown
+
+TEST="hung API call is killed and retried"
+if timeout --foreground -k 1 5 true 2>/dev/null; then
+    setup
+    sed 's/^readonly API_TIMEOUT=60 /readonly API_TIMEOUT=1 /' "$SCRIPT" >"$T/harden-fast"
+    chmod +x "$T/harden-fast"
+    echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"
+    OUT=$(PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" "$T/harden-fast" 2>&1); RC=$?
+    check "exit 1" test "$RC" -eq 1
+    check "4 attempts" test "$(calls_matching 'private-vulnerability')" -eq 4
+    check "reported" grep -q "no complete response within 1s" <<<"$OUT"
+    teardown
+fi
 
 echo "passed: $PASS  failed: $FAIL"
 ((FAIL == 0))
