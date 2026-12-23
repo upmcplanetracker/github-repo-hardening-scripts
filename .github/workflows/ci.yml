@@ -33,3 +33,21 @@ jobs:
         run: shellcheck -x harden-github tests/run-tests.sh tests/fake-gh
       - name: Tests (offline)
         run: tests/run-tests.sh
+
+  # Rust coreutils (uutils) instead of GNU: timeout, base64, mktemp and date matter to the script.
+  test-uutils:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 10
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends \
+            ca-certificates gawk jq util-linux
+          timeout --version | head -n 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tests (offline)
+        run: tests/run-tests.sh
