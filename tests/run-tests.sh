@@ -460,6 +460,29 @@ check "exit 0" test "$RC" -eq 0
 check "enabled" test "$(calls_matching '^PATCH repos/o/r/code-scanning')" -eq 1
 teardown
 
+TEST="CodeQL: unclear or incomplete workflow list stops the step"
+for body in '{}' '{"workflows":null}' \
+    '{"total_count":130,"workflows":[{"name":"a","path":".github/workflows/a.yml"}]}'; do
+    setup
+    route GET repos/o/r/code-scanning/default-setup 200 '{"state":"not-configured"}'
+    route GET 'repos/o/r/actions/workflows?per_page=100' 200 "$body"
+    route PATCH repos/o/r/code-scanning/default-setup 202 '{"run_id":1}'
+    run --codeql
+    check "exit 1 for $body" test "$RC" -eq 1
+    check "no writes for $body" test -z "$(writes)"
+    teardown
+done
+
+TEST="previous protection rules are on record even if the write cannot be verified"
+setup
+route GET repos/o/r/branches/main/protection 200 "$loose"
+seq_route GET repos/o/r/branches/main/protection 500 '{"message":"Server Error"}'
+route PUT repos/o/r/branches/main/protection 200 '{}'
+run
+check "exit 1" test "$RC" -eq 1
+check "rules printed" grep -q 'rules to keep: .*"context":"ci"' <<<"$OUT"
+teardown
+
 # --- Partial responses, false success ----------------------------------------------------------
 TEST="truncated response is retried"
 setup
