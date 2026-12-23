@@ -20,8 +20,9 @@
 
 set -Eeuo pipefail
 
-if ((BASH_VERSINFO[0] < 4)); then
-    echo "harden-github: bash >= 4 required (found $BASH_VERSION)" >&2
+# Older ones treat an empty array as an unbound variable (set -u) and crash.
+if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404)); then
+    echo "harden-github: bash >= 4.4 required (found $BASH_VERSION)" >&2
     exit 2
 fi
 
@@ -565,6 +566,9 @@ harden_branch_protection() {
         fail "could not build branch protection body from existing settings; nothing changed"
         return 0
     fi
+    # Shown before the write: if the run dies or cannot verify after it, a re-run sees a
+    # compliant branch and any rule the PUT dropped would be gone without a trace.
+    [[ $existing == '{}' ]] || info "branch protection rules to keep: $before"
     if ! api PUT "$path" "$body"; then
         if plan_limited; then
             notice "branch protection not available for this repository: $API_MSG"
@@ -766,6 +770,12 @@ harden_codeql() {
     fi
     # A workflow that has not uploaded results yet (new, or failing so far) has no analyses.
     if api GET "repos/$R/actions/workflows?per_page=100"; then
+        # An incomplete list (more than one page) or one of an unknown shape proves nothing.
+        if ! jq -e '(.workflows | type == "array") and .total_count == (.workflows | length)' \
+            <<<"$API_BODY" >/dev/null 2>&1; then
+            fail "workflow list incomplete or unclear; not enabling CodeQL default setup (do it by hand)"
+            return 0
+        fi
         wf=$(jq -r '[ .workflows[]? | select((.path | startswith(".github/workflows/"))
                       and ((.path + " " + .name) | test("codeql"; "i"))) | .path ][0] // empty' <<<"$API_BODY")
         if [[ -n $wf ]]; then

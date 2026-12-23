@@ -4,7 +4,7 @@ Configuration
 Requirements
 ------------
 
-* bash 4 or newer, `gh`, `jq`, `base64`
+* bash 4.4 or newer, `gh`, `jq`, `base64`
 * `gh` authenticated as a user with **admin** rights on the target repositories
   (`gh auth login --scopes repo,security_events`). `GH_TOKEN` / `GH_HOST` work as usual for `gh`.
   The script checks this at startup by calling the API, not with `gh auth status`.
@@ -34,7 +34,7 @@ Baseline (always applied)
    reviews, status checks, push restrictions, linear history, conversation resolution, lock and fork
    sync) and changes only those three settings. If they are already set, it sends no request at all.
    If only `enforce_admins` is missing, it uses that setting's own endpoint and resends nothing else.
-   Otherwise it reads the rules back afterwards. If any other rule changed, the repository is
+   Otherwise it prints the existing rules, writes, and reads the rules back afterwards. If any other rule changed, the repository is
    reported as failed and the rules before and after are printed.
 2. **Secret scanning**: `secret_scanning`, then `secret_scanning_push_protection`. Each one is enabled
    in its own request, and the response is checked to confirm it took effect.
@@ -78,8 +78,8 @@ Opt-in features are **never disabled or rewritten**:
 
 * If default setup is already `configured`, it is left alone, whatever its query suite and languages.
 * If CodeQL has already uploaded analyses, or `.github/workflows` has a CodeQL workflow (advanced
-  setup), it is left alone. If either lookup fails, default setup is not enabled, because GitHub
-  would switch the workflow off.
+  setup), it is left alone. If either lookup fails or is incomplete (more than 100 workflows),
+  default setup is not enabled, because GitHub would switch the workflow off.
 * Otherwise the script enables default setup with the `extended` suite. The first analysis runs
   asynchronously, so check the repository's Security tab.
 * Repositories with no supported languages are reported as `ℹ skipped`, not as failures.
@@ -146,4 +146,5 @@ Development
     tests/run-tests.sh                                   # offline tests, uses tests/fake-gh
     shellcheck -x harden-github tests/run-tests.sh tests/fake-gh
 
-CI runs both on every pull request and every push to `main`.
+CI runs both on every pull request and every push to `main`, on Ubuntu 22.04 and 24.04 and in an Ubuntu 26.04 container (Rust
+coreutils).
