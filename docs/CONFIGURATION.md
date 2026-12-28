@@ -22,8 +22,10 @@ Options
 | `--dependabot` | Dependabot alerts, security updates and `.github/dependabot.yml` (see below) |
 | `--codeql` | CodeQL default setup with the `extended` query suite (see below) |
 | `--actions` | GitHub Actions hardening (see below) |
-| `--all` | `--dependabot --codeql --actions` |
+| `--immutable-releases` | Lock tag and files of future releases (see below) |
+| `--all` | `--dependabot --codeql --actions --immutable-releases` |
 | `-n`, `--dry-run` | Read the current state and print the writes it would make, without making them |
+| `-V`, `--version` | Show the version |
 | `-h`, `--help` | Show usage |
 
 Baseline (always applied)
@@ -48,7 +50,7 @@ Opt-in features
 
 Opt-in features are **never disabled or rewritten**:
 
-* If you leave out the flag, the script makes no Dependabot, CodeQL or Actions API calls, so
+* If you leave out the flag, the script makes no Dependabot, CodeQL, Actions or immutable-releases API calls, so
   whatever you have already enabled stays exactly as it is.
 * If you pass the flag, any part that is already on is skipped. Only parts that are off get
   turned on.
@@ -93,6 +95,14 @@ Opt-in features are **never disabled or rewritten**:
 * On public repositories, fork pull request workflows need approval for **all external
   contributors**.
 * If an organization policy locks these settings, the script reports a notice.
+
+### `--immutable-releases`
+
+* From then on, the tag and the attached files of a release can't be changed once it is published.
+  Releases that already exist stay as they are.
+* **Check your release workflow first.** One that publishes a release and then uploads files to it
+  fails: it must create a draft, upload, then publish. Releases without files are not affected.
+* A version number can't be reused, even after its release is deleted.
 
 Reliability
 -----------

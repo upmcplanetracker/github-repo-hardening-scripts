@@ -14,6 +14,8 @@
 # configuration) is left as it is.
 #   --actions     read-only default GITHUB_TOKEN, Actions cannot approve PRs,
 #                 fork PR workflows from all external contributors need approval (public repos)
+#   --immutable-releases
+#                 tag and files of releases published from now on cannot be changed
 #
 # Every setting is read before it is written, so re-runs make no changes to compliant
 # repositories. See docs/CONFIGURATION.md for details. Run with --help for options.
@@ -31,6 +33,7 @@ unset GH_FORCE_TTY CLICOLOR_FORCE
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
+readonly VERSION="1.2.0"
 readonly API_VERSION="2022-11-28"
 readonly MAX_ATTEMPTS=4          # tries per API call (1 + 3 retries)
 readonly MAX_WAIT=300            # longest single back-off, seconds
@@ -57,6 +60,7 @@ readonly RC_NOTICE=40 RC_SKIP=41 RC_CHANGE=42 RC_ABORT=43
 DO_DEPENDABOT=0
 DO_CODEQL=0
 DO_ACTIONS=0
+DO_IMMUTABLE=0
 DRY_RUN=0
 SKIP_FORKS=0
 OWNER=""
@@ -76,10 +80,13 @@ Opt-in features (off by default)
   --codeql            CodeQL default setup (extended query suite)
   --actions           read-only GITHUB_TOKEN default, no PR approval by Actions,
                       approval required for fork PR workflows (public repos)
+  --immutable-releases
+                      lock tag and files of every release published from now on
   --all               all opt-in features
 
 Other
   -n, --dry-run       read current state and print the changes without making them
+  -V, --version       show the version
   -h, --help          show this help
 
 Exit status: 0 all repositories compliant, 1 one or more failed or were not processed,
@@ -109,13 +116,15 @@ while (($#)); do
         --dependabot) DO_DEPENDABOT=1 ;;
         --codeql) DO_CODEQL=1 ;;
         --actions) DO_ACTIONS=1 ;;
-        --all) DO_DEPENDABOT=1 DO_CODEQL=1 DO_ACTIONS=1 ;;
+        --immutable-releases) DO_IMMUTABLE=1 ;;
+        --all) DO_DEPENDABOT=1 DO_CODEQL=1 DO_ACTIONS=1 DO_IMMUTABLE=1 ;;
         --skip-forks) SKIP_FORKS=1 ;;
         -n | --dry-run) DRY_RUN=1 ;;
         --owner) need_arg "$1" "${2-}"; set_owner "$2"; shift ;;
         --owner=*) need_arg --owner "${1#*=}"; set_owner "${1#*=}" ;;
         --repo) need_arg "$1" "${2-}"; REPOS+=("$2"); shift ;;
         --repo=*) REPOS+=("${1#*=}") ;;
+        -V | --version) echo "harden-github $VERSION"; exit 0 ;;
         -h | --help) usage; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
@@ -843,6 +852,31 @@ harden_actions() {
 }
 
 # ---------------------------------------------------------------------------
+# Opt-in: immutable releases
+# ---------------------------------------------------------------------------
+# harden_immutable_releases — tag and files of releases published from now on can no longer be
+# changed. Existing releases stay as they are. "Off" is documented as 404 but is in practice 200
+# with enabled=false; anything else is not taken for "off".
+harden_immutable_releases() {
+    local path="repos/$R/immutable-releases" enabled=""
+    if api GET "$path"; then
+        enabled=$(jq -r '.enabled? | if type == "boolean" then tostring else "" end' <<<"$API_BODY" 2>/dev/null) || enabled=""
+    elif [[ $API_STATUS == 404 ]]; then
+        enabled=false
+    else
+        fail "read immutable releases: $(api_err)"
+        return 0
+    fi
+    case $enabled in
+        true) ok "immutable releases already enabled" ;;
+        false)
+            put_setting "immutable releases enabled (from the next release on)" "$path" "" '.enabled == true' || true
+            ;;
+        *) fail "unexpected immutable releases data from API; nothing changed" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
 # Driver
 # ---------------------------------------------------------------------------
 
@@ -862,6 +896,7 @@ harden_repo() {
     harden_pvr
     ((DO_CODEQL)) && harden_codeql
     ((DO_ACTIONS)) && harden_actions
+    ((DO_IMMUTABLE)) && harden_immutable_releases
     ((!WOULD_CHANGE || REPO_RC == 1)) || exit "$RC_CHANGE"
     exit "$REPO_RC"
 }
@@ -900,6 +935,7 @@ main() {
     ((DO_DEPENDABOT)) && features+=" +dependabot"
     ((DO_CODEQL)) && features+=" +codeql"
     ((DO_ACTIONS)) && features+=" +actions"
+    ((DO_IMMUTABLE)) && features+=" +immutable-releases"
     ((DRY_RUN)) && features+=" (dry run)"
     echo "Features: $features"
 

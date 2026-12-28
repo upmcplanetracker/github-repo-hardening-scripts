@@ -1,7 +1,7 @@
 Repo Hardener
 =============
 
-One script (`harden-github`) that applies a security baseline to every non-archived repository you own, using the GitHub CLI: default-branch protection, secret scanning with push protection, and private vulnerability reporting. Dependabot, CodeQL and GitHub Actions hardening are opt-in flags.
+One script (`harden-github`) that applies a security baseline to every non-archived repository you own, using the GitHub CLI: default-branch protection, secret scanning with push protection, and private vulnerability reporting. Dependabot, CodeQL, GitHub Actions hardening and immutable releases are opt-in flags.
 
 It is safe to re-run: every setting is read before it is written, existing branch-protection rules are kept, and no security feature is ever turned off. (Force pushes to the default branch, and deleting it, are blocked.)
 
@@ -17,6 +17,7 @@ Quick start
     ./harden-github --dry-run            # show what would change
     ./harden-github                      # baseline only
     ./harden-github --dependabot --codeql
+    ./harden-github --immutable-releases
 
 Dependabot and CodeQL
 ---------------------
