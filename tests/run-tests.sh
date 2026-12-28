@@ -34,6 +34,7 @@ setup() {
         '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
     route GET repos/o/r/actions/permissions/fork-pr-contributor-approval 200 \
         '{"approval_policy":"all_external_contributors"}'
+    route GET repos/o/r/immutable-releases 200 '{"enabled":true,"enforced_by_owner":false}'
 }
 
 teardown() { rm -rf "$T"; }
@@ -635,6 +636,55 @@ check "exit 0" test "$RC" -eq 0
 check "reported" grep -q "PAUSED by GitHub" <<<"$OUT"
 check "counted as a notice" grep -Eq "Compliant with notices: +1" <<<"$OUT"
 check "nothing written" test -z "$(writes)"
+teardown
+
+TEST="immutable releases"
+IR=repos/o/r/immutable-releases
+setup; run
+check "not touched without the flag" test "$(calls_matching immutable)" -eq 0
+run --immutable-releases
+check "already on: exit 0" test "$RC" -eq 0
+check "already on: nothing written" test -z "$(writes)"
+teardown
+for off in '200 {"enabled":false,"enforced_by_owner":false}' '404 {"message":"Not Found"}'; do
+    setup
+    route GET "$IR" "${off%% *}" "${off#* }"
+    run --immutable-releases --dry-run
+    check "off (${off%% *}), dry run: nothing written" test -z "$(writes)"
+    check "off (${off%% *}), dry run: said so" grep -q "would change: immutable releases" <<<"$OUT"
+    rm -rf "$T/count"
+    seq_route GET "$IR" 200 '{"enabled":true,"enforced_by_owner":false}'
+    route PUT "$IR" 204 ''
+    run --immutable-releases
+    check "off (${off%% *}): exit 0" test "$RC" -eq 0
+    check "off (${off%% *}): one PUT" test "$(calls_matching "^PUT $IR")" -eq 1
+    check "off (${off%% *}): reported" grep -q "✓ immutable releases enabled" <<<"$OUT"
+    teardown
+done
+setup; route GET "$IR" 200 '{"enabled":false}'; route PUT "$IR" 409 '{"message":"Conflict"}'
+run --immutable-releases
+check "refused: exit 1" test "$RC" -eq 1
+check "refused: reported" grep -q "not done: immutable releases enabled.*409" <<<"$OUT"
+teardown
+setup; route GET "$IR" 200 '{"enabled":false}'; route PUT "$IR" 204 ''
+run --immutable-releases
+check "accepted but still off: exit 1" test "$RC" -eq 1
+teardown
+for odd in '{}' '{"enabled":"no"}' '[]'; do
+    setup; route GET "$IR" 200 "$odd"; run --immutable-releases
+    check "unexpected answer $odd: exit 1" test "$RC" -eq 1
+    check "unexpected answer $odd: nothing written" test -z "$(writes)"
+    teardown
+done
+setup; run --all
+check "--all includes it" test "$(calls_matching immutable)" -eq 1
+teardown
+
+TEST="--version"
+setup; run --version
+check "exit 0" test "$RC" -eq 0
+check "version" grep -Eq '^harden-github [0-9]+\.[0-9]+\.[0-9]+$' <<<"$OUT"
+check "no API call" test ! -s "$T/calls"
 teardown
 
 echo "passed: $PASS  failed: $FAIL"
