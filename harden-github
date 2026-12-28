@@ -417,7 +417,8 @@ load_repo() {
     # Validate types before trusting anything; git forbids control characters (incl. tab) in
     # branch names, so tab-separating is safe and the branch goes last regardless.
     if ! meta=$(jq -er '
-            select((.archived, .fork, .private) | type == "boolean")
+            select([.archived, .fork, .private] | all(type == "boolean"))
+            | select(.owner.type | type == "string")
             | select(.default_branch | type == "string" and length > 0)
             | select(.full_name | type == "string" and test("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"))
             | [.archived, .fork, .private, (.permissions.admin // false),
@@ -686,7 +687,13 @@ harden_dependabot() {
     if ! api GET "repos/$R/automated-security-fixes" && [[ $API_STATUS != 404 ]]; then
         fail "read Dependabot security updates: $(api_err)"
     elif [[ $API_STATUS != 404 && $(jq -r '.enabled // false' <<<"$API_BODY") == true ]]; then
-        ok "Dependabot security updates already enabled"
+        # GitHub stops opening pull requests when nobody reacts to them for 90 days; "enabled"
+        # stays true. Enabling it again would not be ours to decide: it is already on.
+        if [[ $(jq -r '.paused // false' <<<"$API_BODY") == true ]]; then
+            notice "Dependabot security updates are enabled but PAUSED by GitHub (inactive repository); merge or close a Dependabot PR to resume"
+        else
+            ok "Dependabot security updates already enabled"
+        fi
     else
         put_setting "Dependabot security updates enabled" \
             "repos/$R/automated-security-fixes" "" '.enabled == true' || true

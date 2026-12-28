@@ -3,7 +3,7 @@ Repo Hardener
 
 One script (`harden-github`) that applies a security baseline to every non-archived repository you own, using the GitHub CLI: default-branch protection, secret scanning with push protection, and private vulnerability reporting. Dependabot, CodeQL and GitHub Actions hardening are opt-in flags.
 
-It is safe to re-run: every setting is read before it is written, existing branch-protection rules are kept, and nothing is ever turned off.
+It is safe to re-run: every setting is read before it is written, existing branch-protection rules are kept, and no security feature is ever turned off. (Force pushes to the default branch, and deleting it, are blocked.)
 
 > **AI notice:** this project was written with heavy help from Claude (Anthropic). Review the script before running it against your account, and try `--dry-run` first.
 

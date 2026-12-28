@@ -56,7 +56,8 @@ Opt-in features are **never disabled or rewritten**:
 ### `--dependabot`
 
 1. Dependabot alerts (done first, because security updates require alerts).
-2. Dependabot security updates.
+2. Dependabot security updates. If GitHub has paused them because nobody reacted to Dependabot's
+   pull requests for 90 days, that is reported as a notice; merge or close one of them to resume.
 3. `.github/dependabot.yml` for the `github-actions` ecosystem, committed directly to the default
    branch. This happens only when **all** of these are true:
    * neither `.github/dependabot.yml` nor `.github/dependabot.yaml` exists. An existing file is
@@ -123,7 +124,7 @@ Output and exit codes
 ---------------------
 
 Each step prints `✓` (compliant or changed), `→` (dry run: would change), `ℹ` (not applicable), `⚠` (notice: the feature is not
-available for this repository or plan) or `✗` (failure, followed by the HTTP status and GitHub's
+available for this repository or plan, or needs your attention) or `✗` (failure, followed by the HTTP status and GitHub's
 message).
 
 | Code | Meaning |
