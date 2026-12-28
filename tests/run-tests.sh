@@ -615,5 +615,27 @@ if timeout --foreground -k 1 5 true 2>/dev/null; then
     teardown
 fi
 
+TEST="incomplete repository metadata is never guessed"
+for field in archived fork private owner; do
+    setup
+    route GET repos/o/r 200 "$(repo_json "del(.$field)")"
+    route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
+    run
+    check "no $field: exit 1" test "$RC" -eq 1
+    check "no $field: reported" grep -q "unexpected repository metadata" <<<"$OUT"
+    check "no $field: nothing written" test -z "$(writes)"
+    teardown
+done
+
+TEST="security updates paused by GitHub are reported, not re-enabled"
+setup
+route GET repos/o/r/automated-security-fixes 200 '{"enabled":true,"paused":true}'
+run --dependabot
+check "exit 0" test "$RC" -eq 0
+check "reported" grep -q "PAUSED by GitHub" <<<"$OUT"
+check "counted as a notice" grep -Eq "Compliant with notices: +1" <<<"$OUT"
+check "nothing written" test -z "$(writes)"
+teardown
+
 echo "passed: $PASS  failed: $FAIL"
 ((FAIL == 0))
