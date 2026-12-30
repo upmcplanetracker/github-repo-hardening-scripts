@@ -37,6 +37,7 @@ Options
 | `--pin-actions` | Only actions pinned to a commit SHA may run (see below) |
 | `--strict` | `--require-pr --protect-tags --pin-actions` |
 | `-y`, `--yes` | Do not ask before making changes (see "Plan and confirmation") |
+| `--update` | Replace this script with its newest release (see "Updating") |
 | `-n`, `--dry-run` | Read the current state and print the writes it would make, without making them |
 | `-V`, `--version` | Show the version |
 | `-h`, `--help` | Show usage |
@@ -49,6 +50,7 @@ dropdown with your repositories, a dropdown with the flags, and the text file. T
 
 * **Preview** runs the chosen flags as a dry run, **Apply** makes the changes after asking.
 * **Show settings** lists the current settings of the selected repositories.
+* **Update** installs the newest release of the script.
 * **Browse** shows one repository at a time, with its settings as checkboxes. `Space` marks changes,
   `Enter` applies them after asking, `←` `→` go to the previous and next repository.
 
@@ -59,6 +61,18 @@ line below the list says why. In a dropdown, `a` selects all, `/` filters. `Ctrl
 Browse is the only place where the script turns things off. It works on GitHub's own settings and on the
 files the script made itself. Your own workflows, `dependabot.yml`, tag rulesets and CodeQL workflows are
 shown, never changed. Turning branch protection settings off keeps the other rules.
+
+Updating
+--------
+
+*Update* in the menus, or `./harden-github --update`, installs the newest **release** of this project (not
+what is on `main`). The menus ask first and start the new version afterwards. `--update --dry-run` only looks.
+
+* The download must match GitHub's checksum, be valid bash and carry the release's version number. Otherwise
+  nothing is changed.
+* The old version is kept next to the script as `harden-github.bak`. To go back: `mv harden-github.bak harden-github`.
+* A git checkout is not touched; use `git pull` there. If you may not write to the directory, it says so.
+* Nothing is checked or installed unless you ask for it.
 
 Plan and confirmation
 ---------------------
