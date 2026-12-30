@@ -44,7 +44,7 @@ It says whether that directory is in your `PATH`. If it is not, add it and reloa
 
 Only terminals that are already open need the `source`. If bash still starts an old copy, run `hash -r`.
 
-*Update* in the menus, or `harden-github --update`, installs the newest release wherever the script is.
+The menus look for a new release when they start, install it by themselves and say so. If you have the newest one, the bottom right corner says that. `--no-update-check` turns this off. Without the menus, nothing updates by itself: use `harden-github --update`.
 
 To remove it: `harden-github --uninstall`. It shows what it deletes and asks first. Your repositories keep their settings.
 
