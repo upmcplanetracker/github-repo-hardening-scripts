@@ -1030,13 +1030,15 @@ run_install --uninstall "$T/link" --yes
 check "a link that is named: only the link" test ! -L "$T/link/harden-github" -a -e "$T/src/harden-github"
 run_install --uninstall --install
 check "not with other options" grep -q "cannot be combined" <<<"$OUT"
-git -C "$T/src" init -q && git -C "$T/src" add harden-github
-run_install --uninstall --yes
-check "git checkout: exit 2, stays" test "$RC" = 2 -a -e "$T/src/harden-github"
-ln -s "$T/src/harden-github" "$T/link/harden-github"
-IN_PATH=$T/link run_install --uninstall --yes
-check "link to a checkout: only the link" test "$RC" = 0 -a ! -L "$T/link/harden-github" -a -e "$T/src/harden-github"
-IN_PATH=""
+if command -v git >/dev/null; then     # not in the uutils container of the CI
+    git -C "$T/src" init -q && git -C "$T/src" add harden-github
+    run_install --uninstall --yes
+    check "git checkout: exit 2, stays" test "$RC" = 2 -a -e "$T/src/harden-github"
+    ln -s "$T/src/harden-github" "$T/link/harden-github"
+    IN_PATH=$T/link run_install --uninstall --yes
+    check "link to a checkout: only the link" test "$RC" = 0 -a ! -L "$T/link/harden-github" -a -e "$T/src/harden-github"
+    IN_PATH=""
+fi
 teardown
 
 TEST="--uninstall where only root may write"
