@@ -31,6 +31,7 @@
 #   reload bash. For ~/.local/bin:
 #     echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 #     source ~/.bashrc
+#   To remove it: harden-github --uninstall
 #
 # Every setting is read before it is written, so re-runs make no changes to compliant
 # repositories. See docs/CONFIGURATION.md for details. Run with --help for options.
@@ -52,7 +53,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.7.0"
+readonly VERSION="1.8.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
@@ -101,7 +102,8 @@ SKIP_FORKS=0
 ASSUME_YES=0
 DO_UPDATE=0
 DO_INSTALL=0
-INSTALL_DIR=""                   # --install as typed; empty = ~/.local/bin
+DO_UNINSTALL=0
+INSTALL_DIR=""                   # --install or --uninstall as typed; empty = default
 TUI=0
 OUTPUT=""                        # --output as typed; OUTPUT_FILE is the resolved file
 OWNER=""
@@ -156,6 +158,9 @@ Install
       echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
       source ~/.bashrc
   If bash still starts an old copy afterwards: hash -r
+  --uninstall [DIR]   delete this script and its harden-github.bak, or with DIR the copy
+                      that is there. Shows the files and asks first (--yes: does not ask).
+                      Your repositories keep their settings. With --dry-run: only look
 
 Other
   --status            only list the current settings of the repositories
@@ -215,6 +220,11 @@ while (($#)); do
             DO_INSTALL=1
             if (($# > 1)) && [[ $2 != -* ]]; then need_arg "$1" "$2"; INSTALL_DIR=$2; shift; fi
             ;;
+        --uninstall)
+            DO_UNINSTALL=1
+            if (($# > 1)) && [[ $2 != -* ]]; then need_arg "$1" "$2"; INSTALL_DIR=$2; shift; fi
+            ;;
+        --uninstall=*) need_arg --uninstall "${1#*=}"; DO_UNINSTALL=1 INSTALL_DIR=${1#*=} ;;
         --install=*) need_arg --install "${1#*=}"; DO_INSTALL=1 INSTALL_DIR=${1#*=} ;;
         --tui) TUI=1 ;;
         -o | --output) need_arg "$1" "${2-}"; OUTPUT=$2; shift ;;
@@ -239,6 +249,9 @@ settings=$((DO_DEPENDABOT || DO_CODEQL || DO_ACTIONS || DO_IMMUTABLE || DO_TRIVY
 if ((DO_UPDATE)) && { ((TUI || DO_STATUS || settings || ${#REPOS[@]})) || [[ -n $OWNER$OUTPUT ]]; }; then
     die "--update cannot be combined with other options, except --dry-run (the menus have it too)"
 fi
+if ((DO_UNINSTALL)) && { ((DO_INSTALL || DO_UPDATE || TUI || DO_STATUS || settings || ${#REPOS[@]})) || [[ -n $OWNER$OUTPUT ]]; }; then
+    die "--uninstall cannot be combined with other options, except --yes and --dry-run"
+fi
 if ((DO_INSTALL)) && { ((DO_UPDATE || TUI || DO_STATUS || settings || ${#REPOS[@]})) || [[ -n $OWNER$OUTPUT ]]; }; then
     die "--install cannot be combined with other options, except --dry-run"
 fi
@@ -250,7 +263,7 @@ for r in "${REPOS[@]}"; do
 done
 
 for cmd in gh jq base64 awk sed mktemp; do
-    ((!DO_INSTALL)) || break         # copying the script needs none of them
+    ((!DO_INSTALL && !DO_UNINSTALL)) || break    # copying or deleting the script needs none of them
     command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
 done
 
@@ -2868,20 +2881,27 @@ find_release() {
     fi
 }
 
+# in_checkout FILE — true when git tracks FILE (or cannot tell): it belongs to a clone, not to us.
+in_checkout() {
+    local dir=${1%/*} rc=0
+    [[ -e $dir/.git ]] || return 1
+    # 1 = not tracked: just a download that lies in a repository. Anything else: hands off.
+    git -C "$dir" ls-files --error-unmatch -- "${1##*/}" >/dev/null 2>&1 || rc=$?
+    ((rc != 1))
+}
+
 # find_self — set SELF to the file this script runs from: found through PATH, a link or directly.
 # NEED_SUDO is 1 when only root may replace it, as in /usr/local/bin. Returns 1 with UPDATE_ERR set
 # when it cannot be replaced, or should not be.
 find_self() {
-    local dir rc=0
+    local dir
     UPDATE_ERR="" NEED_SUDO=0
     SELF=$(readlink -f -- "${BASH_SOURCE[0]}") || SELF=""
     dir=${SELF%/*}
     if [[ ! -f $SELF ]]; then
         UPDATE_ERR="this script does not run from a file, so there is nothing to update"
-    elif [[ -e $dir/.git ]]; then
-        # 1 = not tracked: just a download that lies in a repository. Anything else: hands off.
-        git -C "$dir" ls-files --error-unmatch -- "${SELF##*/}" >/dev/null 2>&1 || rc=$?
-        ((rc == 1)) || UPDATE_ERR="$SELF is part of a git checkout; update it with git pull"
+    elif in_checkout "$SELF"; then
+        UPDATE_ERR="$SELF is part of a git checkout; update it with git pull"
     fi
     if [[ -z $UPDATE_ERR && ! -w ${dir:-/} ]]; then
         if ((EUID != 0)) && command -v sudo >/dev/null 2>&1; then
@@ -3094,6 +3114,94 @@ run_install() {
     echo "Installed harden-github $VERSION as $dest"
     [[ -z $old ]] || echo "$old"
     path_help "$INSTALL_DIR"
+}
+
+# is_ours FILE — true when FILE is a version of this script, and not another program of that name.
+is_ours() { [[ -f $1 && $(sed -n 2p -- "$1" 2>/dev/null) == "# harden-github "* ]]; }
+
+# copies_in_path — set COPIES to every harden-github in the PATH, each once.
+COPIES=()
+copies_in_path() {
+    local dir seen=$'\n'
+    local -a dirs
+    COPIES=()
+    IFS=: read -ra dirs <<<"${PATH-}"
+    for dir in "${dirs[@]}"; do
+        [[ $dir == /* && -f $dir/harden-github ]] || continue
+        dir=$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P) || continue     # /bin is often /usr/bin
+        [[ $seen != *$'\n'"$dir"$'\n'* ]] || continue
+        seen+=$dir$'\n'
+        COPIES+=("$dir/harden-github")
+    done
+}
+
+# run_uninstall — --uninstall: delete the running script, or the copy in INSTALL_DIR, with its .bak
+# and the links to it in the PATH. A git checkout stays; only links to it are deleted.
+run_uninstall() {
+    local target f answer="" keep=""
+    local -a files=() as_root=() others=()
+    SUMMARY_DONE=1
+    if [[ -n $INSTALL_DIR ]]; then
+        resolve_install_dir
+        target=$INSTALL_DIR/harden-github
+        [[ -e $target || -L $target ]] || die "there is no $target"
+        # A link that is named explicitly goes by itself; what it leads to was not asked for.
+        [[ ! -L $target ]] || files=("$target")
+    else
+        target=$(readlink -f -- "${BASH_SOURCE[0]-}") || target=""
+        [[ -f $target ]] || die "this script does not run from a file, so there is nothing to delete"
+    fi
+
+    copies_in_path
+    if ((!${#files[@]})); then
+        is_ours "$target" || die "$target is not this script; it was not deleted"
+        for f in "${COPIES[@]}"; do
+            if [[ -L $f && $f -ef $target ]]; then files+=("$f"); fi
+        done
+        if in_checkout "$target"; then
+            ((${#files[@]})) ||
+                die "$target is part of a git checkout and stays. To delete an installed copy, name its directory: --uninstall DIR"
+            keep="$target is part of a git checkout and stays"
+        else
+            files+=("$target")
+            # --install keeps whatever was there before, which may be a file of the user.
+            if is_ours "$target.bak"; then
+                files+=("$target.bak")
+            elif [[ -e $target.bak ]]; then
+                keep="$target.bak is not a version of this script and stays"
+            fi
+        fi
+    fi
+
+    echo "Uninstall harden-github. This deletes:"
+    printf '  %s\n' "${files[@]}"
+    [[ -z $keep ]] || echo "$keep."
+    echo "Your repositories keep their settings, and gh stays logged in."
+    ((!DRY_RUN)) || return 0
+    if ((!ASSUME_YES)); then
+        [[ -t 0 ]] || die "no terminal to ask on; add --yes to delete without asking"
+        read -rp "Delete? [y/N] " answer || true
+        if [[ ! ${answer,,} =~ ^[[:space:]]*(y|yes)[[:space:]]*$ ]]; then
+            echo "Stopped, nothing was deleted."
+            exit 1
+        fi
+    fi
+
+    for f in "${files[@]}"; do
+        [[ ! -w ${f%/*}/ ]] || continue
+        if ((EUID == 0)) || ! command -v sudo >/dev/null 2>&1; then die "no permission to delete $f; nothing was deleted"; fi
+        ((${#as_root[@]})) || echo "Only root may change ${f%/*}, so sudo is needed to delete the script there."
+        as_root=(sudo --)
+    done
+    "${as_root[@]}" rm -f -- "${files[@]}" || die "could not delete everything, see above"
+    echo "Deleted. If bash still looks for it at the old place, run: hash -r"
+
+    copies_in_path
+    for f in "${COPIES[@]}"; do ! is_ours "$f" || others+=("$f"); done
+    if ((${#others[@]})); then
+        echo "Another copy is still in your PATH. To delete it too:"
+        for f in "${others[@]}"; do printf '  %q --uninstall %q\n' "$f" "${f%/*}"; done
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -4057,4 +4165,4 @@ tui_main() {
 }
 
 # One line on purpose: bash reads scripts as it goes, and this one may be updated while running.
-if ((TUI)); then tui_main; elif ((DO_UPDATE)); then run_update; elif ((DO_INSTALL)); then run_install; else run_cli; fi; exit 0
+if ((TUI)); then tui_main; elif ((DO_UPDATE)); then run_update; elif ((DO_INSTALL)); then run_install; elif ((DO_UNINSTALL)); then run_uninstall; else run_cli; fi; exit 0
