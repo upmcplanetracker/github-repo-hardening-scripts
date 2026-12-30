@@ -1,0 +1,81 @@
+name: Plain test ci
+
+# Created by harden-github, trigger: push
+# Runs on every pull request and every push to the default branch.
+on:
+  pull_request:
+  push:
+    branches: ["test/plain-workflows"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# No "uses:" in here, because this repository does not allow all outside actions.
+env:
+  # Change both together. The checksum is in trivy_VERSION_checksums.txt of the Trivy release.
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+
+# A new push to a pull request replaces the run of the one before.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          export GIT_CONFIG_VALUE_0
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - name: Shell scripts
+        run: |
+          files=()
+          while IFS= read -r f; do
+            [[ -f $f && ! -L $f ]] || continue
+            first=$(head -c 64 -- "$f" | tr -d '\0' | head -n 1)
+            if [[ $f == *.sh || $f == *.bash || $first =~ ^\#!.*[/\ ](ba|da|k)?sh($|\ ) ]]; then files+=("$f"); fi
+          done < <(git ls-files)
+          if ((${#files[@]})); then shellcheck --severity=warning -- "${files[@]}"; fi
+      - name: Python syntax
+        run: git ls-files -z '*.py' | xargs -0 -r python3 -m py_compile
+  image:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          export GIT_CONFIG_VALUE_0
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - name: Build
+        run: |
+          podman build --pull=newer --format docker --file Containerfile \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag localhost/image:ci .
+          podman save --output "$RUNNER_TEMP/image.tar" localhost/image:ci
+      - name: Install Trivy (checksum-verified)
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+      - name: Stop on high or critical vulnerabilities that have a fix
+        run: |
+          "$RUNNER_TEMP/trivy" image --input "$RUNNER_TEMP/image.tar" --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1

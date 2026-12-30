@@ -1,0 +1,89 @@
+name: Plain test trivy
+
+# Created by harden-github, trigger: push weekly
+on:
+  pull_request:
+  push:
+    branches: ["test/plain-workflows"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# No "uses:" in here, because this repository does not allow all outside actions.
+env:
+  # Change both together. The checksum is in trivy_VERSION_checksums.txt of the Trivy release.
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+
+# A new push to a pull request replaces the run of the one before.
+concurrency:
+  group: trivy-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          export GIT_CONFIG_VALUE_0
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - name: Install Trivy (checksum-verified)
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+      - name: Dependencies with fixable high or critical vulnerabilities, committed secrets
+        run: |
+          "$RUNNER_TEMP/trivy" fs . --scanners vuln,secret \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          export GIT_CONFIG_VALUE_0
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      # The weekly scan is about what is in use: the published image, if there is one.
+      - name: Get the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=ghcr.io/${GITHUB_REPOSITORY,,}:latest
+          if [[ $GITHUB_EVENT_NAME == schedule ]] &&
+            podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" &&
+            podman pull "$published"; then
+            podman tag "$published" localhost/image:scan
+          else
+            podman build --pull=newer --format docker --file Containerfile --tag localhost/image:scan .
+          fi
+          podman save --output "$RUNNER_TEMP/image.tar" localhost/image:scan
+      - name: Install Trivy (checksum-verified)
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+      - name: Fixable high or critical vulnerabilities in the image
+        run: |
+          "$RUNNER_TEMP/trivy" image --input "$RUNNER_TEMP/image.tar" --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
