@@ -1003,13 +1003,14 @@ check "no call" test ! -s "$T/calls"
 teardown
 
 # tui_start ARGS... — start the TUI in a 100x30 terminal. Its screen goes to $T/screen, tui_keys types.
-# (Background jobs start with SIGINT ignored, see interrupt.)
+# (Background jobs start with SIGINT ignored, see interrupt. The trap is for the shell around the TUI:
+# dash would die of the Ctrl-C that is meant for the TUI.)
 tui_start() {
     mkfifo "$T/keys"
     : >"$T/screen"
     # shellcheck disable=SC2016  # expanded by the inner shell
     PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" TERM=xterm TUI_SCRIPT=$SCRIPT TUI_ARGS="$*" \
-        env --default-signal=INT script -qefc 'stty rows 30 cols 100; "$TUI_SCRIPT" --tui $TUI_ARGS; echo "exit=$?"' "$T/screen" \
+        env --default-signal=INT script -qefc 'trap : INT; stty rows 30 cols 100; "$TUI_SCRIPT" --tui $TUI_ARGS; echo "exit=$?"' "$T/screen" \
         <"$T/keys" >/dev/null 2>&1 &
     TUI_PID=$!
     exec {TUI_FD}>"$T/keys"
