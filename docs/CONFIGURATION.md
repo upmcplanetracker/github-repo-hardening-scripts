@@ -8,7 +8,7 @@ Requirements
 * `gh` authenticated as a user with **admin** rights on the target repositories
   (`gh auth login --scopes repo,security_events,workflow`). `GH_TOKEN` / `GH_HOST` work as usual for `gh`.
   The script checks this at startup by calling the API, not with `gh auth status`. The `workflow`
-  scope is only needed for `--ci` and `--trivy`; add it to an existing login with
+  scope is only needed for `--ci`, `--trivy` and `--trivy-weekly`; add it to an existing login with
   `gh auth refresh --scopes workflow`.
 * For `--tui`: a terminal and `stty` (coreutils). Nothing else to install.
 * Optional: GNU `timeout` (coreutils). Without it, a hung API call is not cut off.
@@ -188,8 +188,8 @@ On the command line, opt-in features are **never disabled or rewritten**:
    pull requests for 90 days, that is reported as a notice; merge or close one of them to resume.
 3. `.github/dependabot.yml`, committed directly to the default branch, with an entry for **every ecosystem
    found in the repository**: npm, bun, deno, pip, uv, conda, Cargo, Go, Bundler, Composer, Maven, Gradle, sbt,
-   NuGet, Swift, Pub, Mix, Elm, Bazel, vcpkg, Nix, Terraform, OpenTofu, Helm, containers, Compose files, dev
-   containers, submodules, pre-commit and GitHub Actions. Each is checked weekly, with minor and patch updates
+   NuGet, .NET SDK, Rust toolchain, Swift, Pub, Mix, Elm, Bazel, vcpkg, Nix, Terraform, OpenTofu, Helm,
+   containers, Compose files, dev containers, submodules, pre-commit and GitHub Actions. Each is checked weekly, with minor and patch updates
    in one pull request, and new versions wait 7 days (security updates do not). This happens only when **all**
    of these are true:
    * neither `.github/dependabot.yml` nor `.github/dependabot.yaml` exists. An existing file is
@@ -236,7 +236,8 @@ CI workflows
 Not part of `--all`, because they commit files. The actions in them are pinned to a commit SHA, tokens are
 read-only unless a job needs more, and jobs have time limits.
 
-If the default branch only accepts pull requests, the script opens one instead of committing.
+If the default branch only accepts pull requests, the script opens one instead of committing, from a branch
+named `harden-github/FILE`. If that branch is still there from an earlier pull request, its file is updated first.
 
 **Repositories that restrict actions** (Settings > Actions > General): GitHub does not start a workflow that uses
 an action the repository does not allow. The script reads that setting first. Unless all actions are allowed, it

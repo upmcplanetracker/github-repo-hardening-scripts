@@ -1270,6 +1270,33 @@ run --ci auto
 check "no second pull request" test "$(calls_matching '^POST')" -eq 0
 teardown
 
+TEST="a branch left from a closed pull request is brought up to date, not proposed as it is"
+for case in same old; do
+    setup
+    tree x:tool
+    route GET repos/o/r/branches/main 200 '{"name":"main","commit":{"sha":"abc"}}'
+    route PUT "repos/o/r/contents/$CI" 409 '{"message":"Could not update file: Changes must be made through a pull request."}'
+    seq_route PUT "repos/o/r/contents/$CI" 422 '{"message":"Invalid request.\n\n\"sha\" wasn'"'"'t supplied."}'
+    seq_route PUT "repos/o/r/contents/$CI" 200 '{}'
+    route GET 'repos/o/r/pulls?state=open&head=o%3Aharden-github%2Fci.yml' 200 '[]'
+    route POST repos/o/r/git/refs 422 '{"message":"Reference already exists"}'
+    route POST repos/o/r/pulls 201 '{"html_url":"https://github.com/o/r/pull/6"}'
+    text="name: old"
+    [[ $case == old ]] || text=$(run --ci auto >/dev/null; committed "$CI"; rm -rf "$T/count"; : >"$T/calls")
+    route GET "repos/o/r/contents/$CI?ref=harden-github%2Fci.yml" 200 \
+        "$(jq -nc --arg t "$text" '{sha: "0ld", content: ($t + "\n" | @base64)}')"
+    run --ci auto
+    check "$case: exit 0" test "$RC" -eq 0
+    check "$case: link shown" grep -q "opened https://github.com/o/r/pull/6" <<<"$OUT"
+    puts=2
+    [[ $case == same ]] || puts=3
+    check "$case: number of commits tried" test "$(calls_matching '^PUT')" -eq "$puts"
+    if [[ $case == old ]]; then
+        check "old: last commit replaces the old file" test "$(grep '^PUT' "$T/calls" | tail -n 1 | grep -c '"sha":"0ld"')" -eq 1
+    fi
+    teardown
+done
+
 # --- Trivy -----------------------------------------------------------------------------------------
 TRIVY=.github/workflows/trivy.yml
 TEST="--trivy runs when the CI runs"
