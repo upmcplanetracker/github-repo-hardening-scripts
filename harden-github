@@ -54,7 +54,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.9.0"
+readonly VERSION="1.9.1"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
@@ -1124,6 +1124,23 @@ commit_file() {
     fi
 }
 
+# put_on_branch URL BRANCH BODY — make the file on BRANCH what BODY says. A branch left from an earlier,
+# closed pull request can hold an older text: that is replaced, never proposed again as it is.
+put_on_branch() {
+    local url=$1 branch=$2 body=$3 status msg sha
+    ! api PUT "$url" "$body" || return 0
+    status=$API_STATUS msg=$API_MSG
+    if api GET "$url?ref=$(urlenc "$branch")"; then
+        # Same text: only the response to the first try was lost.
+        if jq -e --argjson b "$body" '(.content | strings | gsub("\n"; "")) == $b.content' <<<"$API_BODY" >/dev/null; then return 0; fi
+        sha=$(jq -r '.sha? // ""' <<<"$API_BODY")
+        [[ -n $sha ]] && api PUT "$url" "$(jq -c --arg s "$sha" '.sha = $s' <<<"$body")"
+        return
+    fi
+    API_STATUS=$status API_MSG=$msg       # the reason of the first failure says more than a 404
+    return 1
+}
+
 # propose_file URL PATH MESSAGE BODY — commit BODY to a branch of its own and open a pull request.
 propose_file() {
     local url=$1 path=$2 message=$3 body=$4 branch="harden-github/${2##*/}" pulls link
@@ -1142,7 +1159,7 @@ propose_file() {
     if ! api POST "repos/$R/git/refs" "$(jq -nc --arg r "refs/heads/$branch" --arg s "$R_HEAD" '{ref: $r, sha: $s}')" &&
         [[ $API_STATUS != 422 ]]; then
         fail "create branch $branch for $path: $(api_err)"
-    elif ! api PUT "$url" "$body" && ! api GET "$url?ref=$(urlenc "$branch")"; then
+    elif ! put_on_branch "$url" "$branch" "$body"; then
         fail "commit $path to branch $branch: $(api_err)"
     elif ! api POST "repos/$R/pulls" "$(jq -nc --arg t "$message" --arg h "$branch" --arg b "$R_BRANCH" \
         '{title: $t, head: $h, base: $b, body: "Opened by harden-github, because the branch only accepts pull requests."}')" &&
