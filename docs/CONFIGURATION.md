@@ -71,7 +71,10 @@ what is on `main`). The menus ask first and start the new version afterwards. `-
 * The download must match GitHub's checksum, be valid bash and carry the release's version number. Otherwise
   nothing is changed.
 * The old version is kept next to the script as `harden-github.bak`. To go back: `mv harden-github.bak harden-github`.
-* A git checkout is not touched; use `git pull` there. If you may not write to the directory, it says so.
+* It updates the file it runs from, wherever that is, also when it was started through `PATH` or a symbolic link.
+* In a directory that only root may change, such as `/usr/local/bin`, it asks for `sudo` to swap the file, and
+  only for that. Do not start the script itself with `sudo`: root does not have your GitHub login.
+* A git checkout is not touched; use `git pull` there.
 * Nothing is checked or installed unless you ask for it.
 
 Plan and confirmation
@@ -178,6 +181,18 @@ read-only unless a job needs more, and jobs have time limits.
 
 If the default branch only accepts pull requests, the script opens one instead of committing.
 
+**Repositories that restrict actions** (Settings > Actions > General): GitHub does not start a workflow that uses
+an action the repository does not allow. The script reads that setting first. Unless all actions are allowed, it
+writes the workflows without any: plain `git` for the checkout, and the Trivy release itself, pinned by version
+and checksum. Differences:
+
+* Dependabot cannot update that Trivy version. The script can: newer releases of it carry a newer Trivy, and
+  running `--trivy` or `--ci` again updates version and checksum together.
+* No provenance attestation and no dependency review in the CI workflow, because both need an action.
+* If the setting was tightened later, or the file is from a version before 1.6.0, `--status` shows `CANNOT RUN`.
+  `--trivy` or `--ci` then replaces the script's own file. Files you repaired by hand and your own workflows
+  stay as they are.
+
 ### `--ci`
 
 Adds `.github/workflows/ci.yml` to repositories that have no workflows. Repositories with workflows of
@@ -204,7 +219,7 @@ writes a new file.
 
 Add `.github/workflows/trivy.yml`: a [Trivy](https://trivy.dev) scan for fixable high or critical
 vulnerabilities in dependencies, for committed secrets, and for vulnerabilities in the image if there is a
-container file.
+container file. Without dependency files or an image, it only looks for secrets, and the script says so.
 
 * `--trivy` runs it when the repository's CI runs: with releases, or on pull requests and pushes. If a workflow
   already uses Trivy at that point, nothing is added.

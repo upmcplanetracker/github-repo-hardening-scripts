@@ -31,6 +31,7 @@ setup() {
     route GET repos/o/r/automated-security-fixes 200 '{"enabled":true,"paused":false}'
     route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 200 '{"name":"dependabot.yml"}'
     route GET repos/o/r/code-scanning/default-setup 200 '{"state":"configured","query_suite":"default"}'
+    route GET repos/o/r/actions/permissions 200 '{"enabled":true,"allowed_actions":"all","sha_pinning_required":false}'
     route GET repos/o/r/actions/permissions/workflow 200 \
         '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
     route GET repos/o/r/actions/permissions/fork-pr-contributor-approval 200 \
@@ -827,6 +828,69 @@ check "never back to an older one (99.10 > 99.9)" grep -q "newer than the newest
 check "older one not installed" test "$(calls_matching 'ref=v99.9.0')" -eq 0
 teardown
 
+TEST="--update of a script found through PATH"
+installed; release 99.0.0
+OUT=$(cd / && PATH="$T/my bin:$T/bin:$PATH" FAKE_GH_DIR="$T" harden-github --update 2>&1 </dev/null); RC=$?
+check "exit 0" test "$RC" -eq 0
+check "updates the installed file" same "$SCRIPT" "$T/release"
+SCRIPT=$REAL_SCRIPT
+teardown
+
+# protected — like installed, but as a user who may not write to the script's directory. The fake
+# sudo opens it for one command. Everything belongs to that user, since root may always write.
+AS_USER=()
+protected() {
+    installed; release 99.0.0
+    cat >"$T/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo "SUDO $*" | tr '\n' ' ' >>"$FAKE_GH_DIR/sudo_calls"
+if [[ -e $FAKE_GH_DIR/sudo_fails ]]; then
+    echo "sudo: 3 incorrect password attempts" >&2
+    exit 1
+fi
+[[ $1 != -- ]] || shift
+chmod 755 "$FAKE_GH_DIR/my bin"
+"$@"
+rc=$?
+chmod 555 "$FAKE_GH_DIR/my bin"
+exit "$rc"
+EOF
+    chmod +x "$T/bin/sudo"
+    chmod 555 "$T/my bin"
+    if ((EUID == 0)); then
+        chown -R 65534:65534 "$T"
+        AS_USER=(setpriv --reuid=65534 --regid=65534 --clear-groups)
+    fi
+}
+unprotect() { chmod 755 "$T/my bin"; AS_USER=(); SCRIPT=$REAL_SCRIPT; teardown; }
+run_as_user() {
+    OUT=$(PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" HOME="$T" "${AS_USER[@]}" "$SCRIPT" "$@" 2>&1 </dev/null)
+    RC=$?
+}
+
+TEST="--update where only root may write"
+protected
+run_as_user --update --dry-run
+check "dry run: no sudo" test ! -e "$T/sudo_calls"
+touch "$T/sudo_fails"; run_as_user --update
+check "no password: exit 2" test "$RC" -eq 2
+check "no password: says that nothing changed" grep -q "could not replace .*; it was not changed" <<<"$OUT"
+check "no password: script untouched" same "$SCRIPT" "$REAL_SCRIPT"
+rm "$T/sudo_fails" "$T/sudo_calls"; run_as_user --update
+check "exit 0" test "$RC" -eq 0
+check "says why" grep -q "Only root may change $T/my bin, so sudo is needed" <<<"$OUT"
+check "updated" same "$SCRIPT" "$T/release"
+check "old version kept" same "$SCRIPT.bak" "$REAL_SCRIPT"
+check "sudo once, only for the swap" test "$(grep -c SUDO "$T/sudo_calls") $(grep -c 'gh ' "$T/sudo_calls")" = "1 0"
+unprotect
+protected; rm "$T/bin/sudo"
+if ! PATH="$T/bin:/usr/bin:/bin" command -v sudo >/dev/null; then
+    run_as_user --update
+    check "without sudo: exit 2" test "$RC" -eq 2
+    check "without sudo: says why" grep -q "no permission to replace" <<<"$OUT"
+fi
+unprotect
+
 TEST="--update keeps the script when something is wrong"
 installed
 # shellcheck disable=SC2016  # jq filters
@@ -848,6 +912,10 @@ route GET "$PROJECT/releases/latest" 404 '{"message":"Not Found"}'; run --update
 check "no release: exit 2" test "$RC" -eq 2
 touch "$T/logged_out"; run --update
 check "no login: says how" grep -q "gh auth login" <<<"$OUT"
+if ((EUID == 0)); then
+    SUDO_USER=eric run --update
+    check "started with sudo: says to leave it out" grep -q "run it without sudo: the login belongs to eric" <<<"$OUT"
+fi
 rm "$T/logged_out"
 check "script untouched" same "$SCRIPT" "$REAL_SCRIPT"
 check "no backup, no leftovers" test "$(find "$T/my bin" -type f | wc -l)" -eq 1
@@ -1081,6 +1149,120 @@ check "own file: trigger added, weekly kept" test "$(events "$y" | grep -c '^  \
 check "own file: the rest is untouched" test "$(sed '1,/^permissions/d' <<<"$y")" = "$(sed '1,/^permissions/d' <<<"$own")"
 teardown
 
+# --- Workflows where actions are restricted ----------------------------------------------------------
+# uses TEXT — the actions a workflow uses, without comments.
+uses() { grep -v '^ *#' <<<"$1" | grep 'uses:' || true; }
+AP=repos/o/r/actions/permissions
+SEL=repos/o/r/actions/permissions/selected-actions
+
+TEST="workflows without actions where the policy may refuse them"
+# shellcheck disable=SC2089  # JSON
+for policy in '200 {"allowed_actions":"local_only"}' '200 {"allowed_actions":"selected"}' '403 {"message":"Forbidden"}'; do
+    setup
+    tree Dockerfile x:tool README.md
+    route GET "$AP" "${policy%% *}" "${policy#* }"
+    route GET "$SEL" 200 '{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":[]}'
+    route PUT "repos/o/r/contents/$CI" 201 '{}'
+    route PUT "repos/o/r/contents/$TRIVY" 201 '{}'
+    run --ci push --trivy --trivy-weekly
+    y=$(committed "$CI")
+    check "exit 0 for $policy" test "$RC" -eq 0
+    check "CI: no actions for $policy" test -z "$(uses "$y")"
+    check "CI: still scans the image" test "$(grep -c 'sha256sum --check' <<<"$y") $(grep -c 'trivy" image --input' <<<"$y")" = "1 1"
+    check "CI: every job checks out" test "$(grep -c '^  [a-z]*:$' <<<"$(sed '1,/^jobs:/d' <<<"$y")") $(grep -c 'git fetch' <<<"$y")" = "2 2"
+    check "policy looked up once" test "$(calls_matching "^GET $AP ")" -eq 1
+    teardown
+done
+setup
+tree package-lock.json
+route GET "$AP" 200 '{"allowed_actions":"local_only"}'
+route PUT "repos/o/r/contents/$TRIVY" 201 '{}'
+run --trivy --trivy-weekly
+y=$(committed "$TRIVY")
+check "Trivy: no actions" test -z "$(uses "$y")"
+check "Trivy: pinned by version and checksum" test "$(grep -cE '^  TRIVY_(VERSION: "[0-9.]+|SHA256: "[0-9a-f]{64})"$' <<<"$y")" -eq 2
+check "Trivy: scans the files" grep -q 'trivy" fs . --scanners vuln,secret' <<<"$y"
+teardown
+
+TEST="scan without anything to depend on"
+setup
+tree x:tool; route PUT "repos/o/r/contents/$TRIVY" 201 '{}'; run --trivy
+check "says that it looks for secrets only" grep -q "no dependency files on 'main'" <<<"$OUT"
+check "pushes are not cancelled by the next one" grep -q "github.event_name == 'pull_request' && github.ref || github.run_id" <<<"$(committed "$TRIVY")"
+blocked=$(committed "$TRIVY")
+teardown
+
+TEST="a generated workflow that the policy blocks is repaired"
+setup
+tree package-lock.json "$TRIVY"
+file "$TRIVY" "${blocked/trigger: push/trigger: push weekly}"
+route PUT "repos/o/r/contents/$TRIVY" 200 '{}'
+run --trivy
+check "actions allowed: left alone" test -z "$(writes)"
+route GET "$AP" 200 '{"allowed_actions":"selected"}'
+route GET "$SEL" 200 '{"github_owned_allowed":true,"verified_allowed":false,"patterns_allowed":["aquasecurity/*"]}'
+run --trivy
+check "Trivy's actions allowed by name: left alone" test -z "$(writes)"
+route GET "$AP" 200 '{"allowed_actions":"local_only"}'
+run --status
+check "status says so" grep -q "Trivy scan together with the CI.*CANNOT RUN: actions not allowed here; repair with --trivy" <<<"$OUT"
+run --trivy
+y=$(committed "$TRIVY")
+check "replaced by blob id" test "$(body_of PUT "repos/o/r/contents/$TRIVY" | jq -r .sha)" = 0ld
+check "no actions left" test -z "$(uses "$y")"
+check "same triggers" test "$(events "$y" | grep -c '^  \(push\|schedule\)')" -eq 2
+teardown
+setup
+tree Dockerfile "$CI"
+file "$CI" $'name: Release\n\n# Created by harden-github, trigger: release\non:\n  release:\n    types: [published]\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4'
+route GET "$AP" 200 '{"allowed_actions":"local_only"}'
+route PUT "repos/o/r/contents/$CI" 200 '{}'
+run --ci auto
+y=$(committed "$CI")
+check "CI too: no actions left" test -z "$(uses "$y")"
+check "CI too: still only on release, still publishes" test "$(events "$y" | tr -d ' \n') $(grep -c 'podman push' <<<"$y")" = "release:types:[published] 1"
+teardown
+
+TEST="a workflow repaired by hand stays"
+setup
+tree x:tool "$TRIVY"
+file "$TRIVY" "name: Trivy
+
+# Created by harden-github, trigger: push weekly. Edited by hand since:
+# no \"uses:\" in here, for the reason given in ci.yml.
+on:
+  pull_request:
+  push:
+    branches: [\"main\"]
+  schedule:
+    - cron: \"23 6 * * 1\"
+
+jobs:
+  files:
+    env:
+      TRIVY_VERSION: \"99.0.0\"
+      TRIVY_SHA256: abc"
+route GET "$AP" 200 '{"allowed_actions":"local_only"}'
+route PUT "repos/o/r/contents/$CI" 201 '{}'
+run --trivy --trivy-weekly --ci auto
+check "exit 0" test "$RC" -eq 0
+check "not touched" test "$(calls_matching "^PUT repos/o/r/contents/$TRIVY")" -eq 0
+teardown
+
+TEST="an old Trivy release is replaced"
+setup
+tree package-lock.json "$TRIVY"
+own=$(printf '%s\n' 'name: Trivy' '' '# Created by harden-github, trigger: push' 'on:' '  push:' '' '# mine' 'env:' \
+    '  TRIVY_VERSION: "0.9.1"' '  TRIVY_SHA256: "old"' 'jobs:')
+file "$TRIVY" "$own"
+route GET "$AP" 200 '{"allowed_actions":"local_only"}'
+route PUT "repos/o/r/contents/$TRIVY" 200 '{}'
+run --trivy
+y=$(committed "$TRIVY")
+check "version and checksum together" test "$(sed -n 's/^readonly \(TRIVY_VERSION\|TRIVY_SHA256\)=/  \1: /p' "$SCRIPT")" = "$(grep '^  TRIVY_' <<<"$y")"
+check "the rest stays" test "$(sed '1,/^# mine/d; /TRIVY_/d' <<<"$y")" = $'env:\njobs:'
+teardown
+
 # --- Strict ----------------------------------------------------------------------------------------
 TEST="--all does not include --strict, --ci or --trivy"
 setup; run --all
@@ -1176,8 +1358,8 @@ tui_start() {
     mkfifo "$T/keys"
     : >"$T/screen"
     # shellcheck disable=SC2016  # expanded by the inner shell
-    PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" TERM=xterm TUI_SCRIPT=$SCRIPT TUI_ARGS="$*" \
-        env --default-signal=INT script -qefc 'trap : INT; stty rows 30 cols 100; "$TUI_SCRIPT" --tui $TUI_ARGS; echo "exit=$?"' "$T/screen" \
+    PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" TERM=xterm TUI_SCRIPT=$SCRIPT TUI_ARGS="$*" TUI_AS="${AS_USER[*]}" \
+        env --default-signal=INT script -qefc 'trap : INT; stty rows 30 cols 100; $TUI_AS "$TUI_SCRIPT" --tui $TUI_ARGS; echo "exit=$?"' "$T/screen" \
         <"$T/keys" >/dev/null 2>&1 &
     TUI_PID=$!
     exec {TUI_FD}>"$T/keys"
@@ -1289,6 +1471,23 @@ tui_stop
 check "temp dirs removed" test -z "$(find "$T" -maxdepth 1 -name 'harden-github.*')"
 SCRIPT=$REAL_SCRIPT
 teardown
+
+TEST="TUI: update where only root may write"
+protected; touch "$T/sudo_fails"
+tui_start --repo o/r
+tui_wait "Update"
+tui_keys '\e[F' '\e[A' "$ENTER"; check "announces sudo" tui_wait "sudo may ask for your password"
+tui_keys "$ENTER"; check "refused: back in the menus with the reason" tui_wait "it was not changed"
+check "the prompt had the normal screen" grep -aq "3 incorrect password attempts" "$T/screen"
+rm "$T/sudo_fails"
+tui_keys "$ENTER"; tui_wait "Browse"
+tui_keys "$ENTER"; tui_wait "Update and restart"
+tui_keys "$ENTER"; check "the new version starts" tui_wait "harden-github 99.0.0"
+check "installed" same "$SCRIPT" "$T/release"
+tui_wait "Browse"
+tui_keys q; check "quits" tui_wait "exit=0"
+tui_stop
+unprotect
 
 TEST="TUI: no login"
 setup; touch "$T/logged_out"
