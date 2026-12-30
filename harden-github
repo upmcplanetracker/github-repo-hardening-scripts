@@ -46,7 +46,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.5.0"
+readonly VERSION="1.6.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
@@ -62,6 +62,10 @@ readonly USES_CHECKOUT="actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b
 readonly USES_DEPENDENCY_REVIEW="actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1"
 readonly USES_TRIVY="aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0"
 readonly USES_ATTEST="actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2"
+# For repositories that do not allow outside actions: the Trivy release itself, for x86-64 Linux. The
+# checksum is in trivy_VERSION_checksums.txt of the release. Always change both.
+readonly TRIVY_VERSION="0.77.0"
+readonly TRIVY_SHA256="c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
 readonly CI_FILE=".github/workflows/ci.yml"
 readonly CI_MARKER="# Created by harden-github, trigger:"   # followed by push or release
 readonly TRIVY_FILE=".github/workflows/trivy.yml"           # same marker: push or release, weekly
@@ -140,8 +144,9 @@ Other
   -y, --yes           do not ask before making changes. Without it, a run from a terminal
                       shows its plan and asks; cron jobs and services are never asked
   -n, --dry-run       read current state and print the changes without making them
-  --update            replace this script with its newest release on GitHub; the old
-                      version is kept as harden-github.bak. With --dry-run: only look
+  --update            replace this script, wherever it is installed, with its newest
+                      release on GitHub; the old version is kept as harden-github.bak.
+                      Asks for sudo when needed. With --dry-run: only look
   -V, --version       show the version
   -h, --help          show this help
 
@@ -560,6 +565,15 @@ api() {
     done
 }
 
+# login_hint — what to do about a missing login. With sudo, gh looks for root's login, not the user's.
+login_hint() {
+    if ((EUID == 0)) && [[ -n ${SUDO_USER-} ]]; then
+        echo "(run it without sudo: the login belongs to $SUDO_USER, not to root)"
+    else
+        echo "(run: $LOGIN_CMD)"
+    fi
+}
+
 # check_login — set LOGIN to the authenticated user. Returns 1 with LOGIN_ERR saying what is wrong.
 LOGIN="" LOGIN_ERR="" TOKEN_SCOPES=""
 check_login() {
@@ -570,7 +584,7 @@ check_login() {
         return 0
     fi
     if [[ $API_STATUS == 401 ]]; then
-        LOGIN_ERR="not logged in to GitHub: $API_MSG (run: $LOGIN_CMD)"
+        LOGIN_ERR="not logged in to GitHub: $API_MSG $(login_hint)"
     else
         LOGIN_ERR="GitHub API unreachable: $(api_err)"
     fi
@@ -1262,6 +1276,54 @@ workflow_triggers() {
         }'
 }
 
+# used_actions — read a workflow or action file on stdin, print what its "uses:" lines refer to.
+used_actions() {
+    sed -nE "s/^[[:space:]]*(-[[:space:]]+)?[\"']?uses[\"']?:[[:space:]]*[\"']?([^\"'[:space:]#]+).*/\2/p"
+}
+
+# action_policy — may workflows of $R use actions from outside? Sets ACTIONS, once per repository, to
+#   all      any of them
+#   blocked  none, or only selected ones without Trivy's
+#   unclear  selected ones that may include Trivy's, or the policy could not be read
+ACTIONS=""
+action_policy() {
+    [[ -z $ACTIONS ]] || return 0
+    ACTIONS=unclear
+    api GET "repos/$R/actions/permissions" || return 0
+    case $(jq -r '.allowed_actions? // ""' <<<"$API_BODY") in
+        all) ACTIONS=all ;;
+        local_only) ACTIONS=blocked ;;
+        selected)
+            if api GET "repos/$R/actions/permissions/selected-actions" &&
+                jq -e '.verified_allowed == false and (.patterns_allowed | type == "array")
+                    and (any(.patterns_allowed[]; test("^(\\*|aquasecurity/)")) | not)' <<<"$API_BODY" >/dev/null 2>&1; then
+                ACTIONS=blocked
+            fi
+            ;;
+    esac
+}
+
+# policy_blocks TEXT — true when workflow TEXT uses outside actions and $R does not allow them. GitHub
+# then refuses to start the whole workflow.
+policy_blocks() {
+    grep -qvE '^(\./|docker://)' < <(used_actions <<<"$1") || return 1
+    action_policy
+    [[ $ACTIONS == blocked ]]
+}
+
+# old_trivy_pin TEXT — true when a workflow downloads a Trivy release older than TRIVY_VERSION.
+old_trivy_pin() {
+    local pinned
+    pinned=$(sed -nE 's/^ *TRIVY_VERSION: "([0-9]{1,6}(\.[0-9]{1,6}){2})"$/\1/p' <<<"$1" | head -n 1)
+    [[ -n $pinned ]] && newer "$TRIVY_VERSION" "$pinned"
+}
+
+# new_trivy_pin — copy a workflow from stdin with version and checksum brought up to date together.
+# Dependabot cannot do this, because it only knows about actions.
+new_trivy_pin() {
+    sed -E "s/^( *TRIVY_VERSION: ).*/\1\"$TRIVY_VERSION\"/; s/^( *TRIVY_SHA256: ).*/\1\"$TRIVY_SHA256\"/"
+}
+
 # scan_workflows — read all workflows except CodeQL's and find out what runs when. Returns 1 with
 # WF_ERR set when one cannot be read. Sets
 #   WF_COUNT, WF_NAMES           number of files; "name: events; name: events"
@@ -1269,13 +1331,14 @@ workflow_triggers() {
 #   WF_OWN                       1 when ci.yml was made by this script
 #   TRIVY_EVENT, TRIVY_WEEKLY    the workflow that runs Trivy on pushes or releases / on a schedule
 #   TRIVY_OWN                    marker of our trivy.yml, such as "push weekly"
+#   CI_TEXT, TRIVY_TEXT          contents of our ci.yml and trivy.yml
 # Our trivy.yml is not counted in the WF_ variables: they are about the repository's CI.
 WF_COUNT=0 WF_NAMES="" WF_PUSH=off WF_RELEASE=off WF_OWN=0 WF_ERR=""
-TRIVY_EVENT="" TRIVY_WEEKLY="" TRIVY_OWN=""
+TRIVY_EVENT="" TRIVY_WEEKLY="" TRIVY_OWN="" CI_TEXT="" TRIVY_TEXT=""
 scan_workflows() {
     local f events own
     WF_COUNT=0 WF_NAMES="" WF_PUSH=off WF_RELEASE=off WF_OWN=0 WF_ERR=""
-    TRIVY_EVENT="" TRIVY_WEEKLY="" TRIVY_OWN=""
+    TRIVY_EVENT="" TRIVY_WEEKLY="" TRIVY_OWN="" CI_TEXT="" TRIVY_TEXT=""
     if ! load_tree; then
         WF_ERR=$TREE_ERR
         return 1
@@ -1293,10 +1356,10 @@ scan_workflows() {
             [[ $events != *", schedule,"* ]] || TRIVY_WEEKLY=${f##*/}
         fi
         if [[ $f == "$TRIVY_FILE" && -n $own ]]; then
-            TRIVY_OWN=$own
+            TRIVY_OWN=$own TRIVY_TEXT=$FILE_TEXT
             continue
         fi
-        [[ $f != "$CI_FILE" || -z $own ]] || WF_OWN=1
+        [[ $f != "$CI_FILE" || -z $own ]] || WF_OWN=1 CI_TEXT=$FILE_TEXT
         [[ $events != *", push,"* ]] || WF_PUSH=on
         [[ $events != *", release,"* && $events != *", tag push,"* ]] || WF_RELEASE=on
         events=${events#, } events=${events%,}
@@ -1352,6 +1415,88 @@ EOF
     fi
 }
 
+# The generated workflows come in two kinds. Where any action is allowed, they use actions, which
+# Dependabot keeps up to date. Otherwise they are "plain": without a single "uses:", since GitHub
+# does not start a workflow that has one it does not allow. (write_ci and write_trivy look the policy up
+# beforehand: in a command substitution the answer would be lost and asked for again.)
+plain() { action_policy; [[ $ACTIONS != all ]]; }
+
+# plain_header — comment and variables at the top of a plain workflow; nothing for the other kind.
+plain_header() {
+    plain || return 0
+    cat <<EOF
+
+
+# No "uses:" in here, because this repository does not allow all outside actions.
+env:
+  # Change both together. The checksum is in trivy_VERSION_checksums.txt of the Trivy release.
+  TRIVY_VERSION: "$TRIVY_VERSION"
+  TRIVY_SHA256: "$TRIVY_SHA256"
+EOF
+}
+
+# step_checkout — print the step that checks out the repository.
+step_checkout() {
+    if ! plain; then
+        cat <<EOF
+      - uses: $USES_CHECKOUT
+        with:
+          persist-credentials: false
+EOF
+        return 0
+    fi
+    # The token (needed for private repositories) goes through the environment and is not stored.
+    cat <<'EOF'
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader
+          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          export GIT_CONFIG_VALUE_0
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+EOF
+}
+
+# step_trivy files|image NAME — print the step that scans the checked-out files or
+# $RUNNER_TEMP/image.tar and fails on high or critical findings that can be fixed.
+step_trivy() {
+    local target
+    if ! plain; then
+        # shellcheck disable=SC2016  # expanded in the workflow
+        target='input: ${{ runner.temp }}/image.tar'
+        [[ $1 != files ]] || target=$'scan-type: fs\n          scan-ref: .'
+        cat <<EOF
+      - name: $2
+        uses: $USES_TRIVY
+        with:
+          $target
+          scanners: $([[ $1 == files ]] && echo vuln,secret || echo vuln)
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+EOF
+        return 0
+    fi
+    # shellcheck disable=SC2016  # expanded in the workflow
+    target='image --input "$RUNNER_TEMP/image.tar" --scanners vuln'
+    [[ $1 != files ]] || target='fs . --scanners vuln,secret'
+    cat <<EOF
+      - name: Install Trivy (checksum-verified)
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "\$RUNNER_TEMP/trivy.tar.gz" \\
+            "https://github.com/aquasecurity/trivy/releases/download/v\${TRIVY_VERSION}/trivy_\${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "\$TRIVY_SHA256  \$RUNNER_TEMP/trivy.tar.gz" | sha256sum --check -
+          tar -xzf "\$RUNNER_TEMP/trivy.tar.gz" -C "\$RUNNER_TEMP" trivy
+      - name: $2
+        run: |
+          "\$RUNNER_TEMP/trivy" $target \\
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+EOF
+}
+
 # ci_yaml TRIGGER — print a workflow for this repository that runs on "push" (and pull requests) or
 # only on "release"; nothing when there is nothing to check or build. Repositories with a container
 # file get an image build and scan; the release variant also publishes the image to ghcr.io.
@@ -1372,7 +1517,7 @@ on:
     types: [published]
 
 permissions:
-  contents: read
+  contents: read$(plain_header)
 
 concurrency:
   group: release-\${{ github.ref }}
@@ -1393,10 +1538,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: read$(plain_header)
 
+# A new push to a pull request replaces the run of the one before.
 concurrency:
-  group: ci-\${{ github.ref }}
+  group: ci-\${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -1410,9 +1556,7 @@ EOF
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: $USES_CHECKOUT
-        with:
-          persist-credentials: false
+$(step_checkout)
 $checks
 EOF
     fi
@@ -1433,23 +1577,14 @@ EOF
 EOF
         cat <<EOF
     steps:
-      - uses: $USES_CHECKOUT
-        with:
-          persist-credentials: false
+$(step_checkout)
       - name: Build
         run: |
           podman build --pull=newer --format docker --file $file \\
             --label "org.opencontainers.image.source=\$GITHUB_SERVER_URL/\$GITHUB_REPOSITORY" \\
             --tag localhost/image:ci .
           podman save --output "\$RUNNER_TEMP/image.tar" localhost/image:ci
-      - name: Stop on high or critical vulnerabilities that have a fix
-        uses: $USES_TRIVY
-        with:
-          input: \${{ runner.temp }}/image.tar
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+$(step_trivy image "Stop on high or critical vulnerabilities that have a fix")
 EOF
         [[ $trigger != release ]] || cat <<EOF
       - name: Publish to ghcr.io
@@ -1468,6 +1603,9 @@ EOF
             podman push --digestfile "\$RUNNER_TEMP/digest" localhost/image:ci "docker://\$image:\$tag"
           done
           { echo "image=\$image"; echo "digest=\$(<"\$RUNNER_TEMP/digest")"; } >>"\$GITHUB_OUTPUT"
+EOF
+        # Only possible with an action.
+        [[ $trigger != release ]] || plain || cat <<EOF
       - name: Record how the image was built
         if: \${{ !github.event.repository.private }}
         uses: $USES_ATTEST
@@ -1477,17 +1615,15 @@ EOF
 EOF
     fi
 
-    # Needs the dependency graph, which free private repositories do not have.
-    if [[ $trigger == push && $R_PRIVATE == false ]]; then
+    # Needs an action, and the dependency graph, which free private repositories do not have.
+    if [[ $trigger == push && $R_PRIVATE == false ]] && ! plain; then
         cat <<EOF
   dependencies:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: $USES_CHECKOUT
-        with:
-          persist-credentials: false
+$(step_checkout)
       - name: Stop on new dependencies with known vulnerabilities
         uses: $USES_DEPENDENCY_REVIEW
 EOF
@@ -1506,6 +1642,7 @@ workflow_scope() {
 write_ci() {
     local text
     workflow_scope "$CI_FILE" || return 0
+    action_policy
     text=$(ci_yaml "$1")
     if [[ -z $text ]]; then
         info "nothing on '$R_BRANCH' that the CI workflow could check or build; not created"
@@ -1529,6 +1666,19 @@ harden_ci() {
         return 0
     fi
     present=$(workflow_files | grep -iv codeql | grep -vxF "$TRIVY_FILE" | sed 's|.*/||' | paste -sd ' ' -) || true
+    if [[ $present == "${CI_FILE##*/}" ]] && scan_workflows && ((WF_OWN)); then
+        read_file "$CI_FILE" || { fail "read $CI_FILE: $(api_err)"; return 0; }
+        if policy_blocks "$CI_TEXT"; then
+            info "$CI_FILE uses actions that this repository does not allow, so it cannot run; replacing it"
+            mode=push
+            ! grep -qx "$CI_MARKER release.*" <<<"$CI_TEXT" || mode=release
+            write_ci "$mode" "$FILE_SHA"
+            return 0
+        elif old_trivy_pin "$CI_TEXT"; then
+            commit_file "$CI_FILE" "$(new_trivy_pin <<<"$CI_TEXT")" "ci: update Trivy to $TRIVY_VERSION" "$FILE_SHA"
+            return 0
+        fi
+    fi
     if [[ -n $present ]]; then
         ok "workflows already present ($present); left unchanged"
         return 0
@@ -1568,10 +1718,11 @@ trivy_yaml() {
     cat <<EOF
 
 permissions:
-  contents: read
+  contents: read$(plain_header)
 
+# A new push to a pull request replaces the run of the one before.
 concurrency:
-  group: trivy-\${{ github.ref }}
+  group: trivy-\${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -1579,18 +1730,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: $USES_CHECKOUT
-        with:
-          persist-credentials: false
-      - name: Dependencies with fixable high or critical vulnerabilities, committed secrets
-        uses: $USES_TRIVY
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+$(step_checkout)
+$(step_trivy files "Dependencies with fixable high or critical vulnerabilities, committed secrets")
 EOF
     [[ -n $file ]] || return 0
     cat <<EOF
@@ -1601,9 +1742,7 @@ EOF
       contents: read
       packages: read
     steps:
-      - uses: $USES_CHECKOUT
-        with:
-          persist-credentials: false
+$(step_checkout)
       # The weekly scan is about what is in use: the published image, if there is one.
       - name: Get the image
         env:
@@ -1618,30 +1757,31 @@ EOF
             podman build --pull=newer --format docker --file $file --tag localhost/image:scan .
           fi
           podman save --output "\$RUNNER_TEMP/image.tar" localhost/image:scan
-      - name: Fixable high or critical vulnerabilities in the image
-        uses: $USES_TRIVY
-        with:
-          input: \${{ runner.temp }}/image.tar
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+$(step_trivy image "Fixable high or critical vulnerabilities in the image")
 EOF
 }
 
 # write_trivy EVENT WEEKLY — bring trivy.yml to these triggers: create it, or swap the triggers of our
-# own one and leave everything below them (edits, updated action versions) as it is.
+# own one and leave everything below them (edits, updated action versions) as it is. One that the
+# repository's policy blocks is written anew, since it cannot run anyway.
 write_trivy() {
     local text when="" sha=""
     case $1 in push) when="pull requests, pushes" ;; release) when="releases" ;; esac
     workflow_scope "$TRIVY_FILE" || return 0
+    action_policy
     if [[ -n $TRIVY_OWN ]]; then
         read_file "$TRIVY_FILE" || { fail "read $TRIVY_FILE: $(api_err)"; return 0; }
         sha=$FILE_SHA
-        text=$(new=$(trivy_triggers "$1" "$2") marker=$CI_MARKER awk '
-            index($0, ENVIRON["marker"]) == 1 && !done { print ENVIRON["new"]; skip = done = 1; next }
-            skip && $0 == "" { skip = 0 }
-            !skip' <<<"$FILE_TEXT")
+        if policy_blocks "$FILE_TEXT"; then
+            info "$TRIVY_FILE uses actions that this repository does not allow, so it cannot run; replacing it"
+            text=$(trivy_yaml "$1" "$2")
+        else
+            text=$(new=$(trivy_triggers "$1" "$2") marker=$CI_MARKER awk '
+                index($0, ENVIRON["marker"]) == 1 && !done { print ENVIRON["new"]; skip = done = 1; next }
+                skip && $0 == "" { skip = 0 }
+                !skip' <<<"$FILE_TEXT")
+            ! old_trivy_pin "$text" || text=$(new_trivy_pin <<<"$text")
+        fi
     elif tree_has "^${TRIVY_FILE//./\\.}\$"; then
         fail "$TRIVY_FILE was not made by harden-github; not changed"
         return 0
@@ -1650,6 +1790,9 @@ write_trivy() {
     fi
     ((!$2)) || when+="${when:+, }weekly"
     info "Trivy scan runs on: $when"
+    if [[ -z $(container_file) ]] && ! tree_has "$LOCK_FILES_RE"; then
+        info "no dependency files on '$R_BRANCH': for now this only looks for committed secrets"
+    fi
     commit_file "$TRIVY_FILE" "$text" "ci: Trivy scan ($when)" "$sha"
 }
 
@@ -1665,6 +1808,9 @@ trivy_event() {
     fi
 }
 
+# Files that Trivy finds dependencies in.
+readonly LOCK_FILES_RE='(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|requirements[^/]*\.txt|poetry\.lock|uv\.lock|Pipfile\.lock|Cargo\.lock|go\.mod|composer\.lock|Gemfile\.lock|pom\.xml|gradle\.lockfile|packages\.lock\.json|pubspec\.lock|mix\.lock|Package\.resolved)$'
+
 # harden_trivy — add the missing ones of the two scans (DO_TRIVY, DO_TRIVY_WEEKLY).
 harden_trivy() {
     ((R_HAS_BRANCH)) || return 0
@@ -1675,16 +1821,18 @@ harden_trivy() {
     fi
     if [[ $TRIVY_OWN =~ ^(push|release) ]]; then event=${BASH_REMATCH[1]}; fi
     [[ $TRIVY_OWN != *weekly* ]] || weekly=1
+    # Our file, but it cannot run or its Trivy is out of date.
+    if [[ -n $TRIVY_OWN ]] && { policy_blocks "$TRIVY_TEXT" || old_trivy_pin "$TRIVY_TEXT"; }; then need=1; fi
     if ((DO_TRIVY)); then
         if [[ -n $TRIVY_EVENT ]]; then
-            ok "Trivy already scans in $TRIVY_EVENT; left unchanged"
+            ((need)) || ok "Trivy already scans in $TRIVY_EVENT; left unchanged"
         else
             event=$(trivy_event) need=1
         fi
     fi
     if ((DO_TRIVY_WEEKLY)); then
         if [[ -n $TRIVY_WEEKLY ]]; then
-            ok "Trivy already scans on a schedule in $TRIVY_WEEKLY; left unchanged"
+            ((need)) || ok "Trivy already scans on a schedule in $TRIVY_WEEKLY; left unchanged"
         else
             weekly=1 need=1
         fi
@@ -1865,7 +2013,7 @@ unpinned_actions() {
     while IFS= read -r f; do
         [[ -n $f ]] || continue
         read_file "$f" || return 1
-        refs+=$(sed -nE "s/^[[:space:]]*(-[[:space:]]+)?[\"']?uses[\"']?:[[:space:]]*[\"']?([^\"'[:space:]#]+).*/\2/p" <<<"$FILE_TEXT")$'\n'
+        refs+=$(used_actions <<<"$FILE_TEXT")$'\n'
     done < <(jq -r '.[].path | select(test("^\\.github/workflows/[^/]+\\.ya?ml$|(^|/)action\\.ya?ml$"))' <<<"$TREE")
     grep -vE '^$|^\./|^docker://|@[0-9a-f]{40}$' <<<"$refs" | sort -u || true
 }
@@ -2114,13 +2262,15 @@ status_codeql() {
 # status_ci — when the workflows run and whether they include Trivy. Files made by this script can be
 # changed; the user's own are only shown.
 status_ci() {
-    local key
+    local key trivy_note=""
     if ((!R_HAS_BRANCH)) || ! scan_workflows; then
         for key in ci_push ci_release trivy trivy_weekly; do
             if ((R_HAS_BRANCH)); then emit "$key" err "$WF_ERR"; else emit "$key" na "no commits yet"; fi
         done
         return 0
     fi
+    if [[ -n $CI_TEXT ]] && policy_blocks "$CI_TEXT"; then WF_NAMES+=" ($POLICY_NOTE --ci)"; fi
+    if [[ -n $TRIVY_TEXT ]] && policy_blocks "$TRIVY_TEXT"; then trivy_note=" ($POLICY_NOTE --trivy)"; fi
     if ((WF_COUNT == 0 || (WF_COUNT == 1 && WF_OWN))); then
         emit ci_push "$WF_PUSH" "$WF_NAMES"
         emit ci_release "$WF_RELEASE" "$WF_NAMES"
@@ -2128,16 +2278,17 @@ status_ci() {
         if [[ $WF_PUSH == on ]]; then emit ci_push fixed "$WF_NAMES"; else emit ci_push na "own workflows, $WF_NAMES"; fi
         if [[ $WF_RELEASE == on ]]; then emit ci_release fixed "$WF_NAMES"; else emit ci_release na "own workflows, $WF_NAMES"; fi
     fi
-    status_trivy trivy "$TRIVY_EVENT"
-    status_trivy trivy_weekly "$TRIVY_WEEKLY"
+    status_trivy trivy "$TRIVY_EVENT" "$trivy_note"
+    status_trivy trivy_weekly "$TRIVY_WEEKLY" "$trivy_note"
 }
 
-# status_trivy KEY WORKFLOW — off without a workflow, on when it is our trivy.yml, else fixed.
+# status_trivy KEY WORKFLOW NOTE — off without a workflow, on when it is our trivy.yml, else fixed.
+readonly POLICY_NOTE="CANNOT RUN: actions not allowed here; repair with"
 status_trivy() {
     if [[ -z $2 ]]; then
         emit "$1" off
     elif [[ -n $TRIVY_OWN && $2 == "${TRIVY_FILE##*/}" ]]; then
-        emit "$1" on "$2, runs on ${TRIVY_OWN/ weekly/ and weekly}"
+        emit "$1" on "$2, runs on ${TRIVY_OWN/ weekly/ and weekly}$3"
     else
         emit "$1" fixed "in $2"
     fi
@@ -2658,7 +2809,7 @@ run_cli() {
 # ---------------------------------------------------------------------------
 # Self-update
 # ---------------------------------------------------------------------------
-UPDATE_ERR="" NEW_VERSION="" SELF=""
+UPDATE_ERR="" NEW_VERSION="" SELF="" NEED_SUDO=0
 
 # newer A B — true when version A (such as 1.10.0) is higher than B.
 newer() {
@@ -2680,7 +2831,7 @@ find_release() {
     NEW_VERSION="" UPDATE_ERR=""
     if ! GH_HOST=github.com api GET "repos/$PROJECT/releases/latest"; then
         UPDATE_ERR="cannot look up the newest release: $(api_err)"
-        [[ $API_STATUS != 401 ]] || UPDATE_ERR+=" (run: $LOGIN_CMD)"
+        [[ $API_STATUS != 401 ]] || UPDATE_ERR+=" $(login_hint)"
         return 1
     fi
     NEW_VERSION=$(jq -r '.tag_name? | strings | select(test("^v[0-9]{1,6}(\\.[0-9]{1,6}){2}$")) | ltrimstr("v")' <<<"$API_BODY")
@@ -2690,11 +2841,12 @@ find_release() {
     fi
 }
 
-# find_self — set SELF to the file this script runs from. Returns 1 with UPDATE_ERR set when it
-# cannot be replaced, or should not be.
+# find_self — set SELF to the file this script runs from: found through PATH, a link or directly.
+# NEED_SUDO is 1 when only root may replace it, as in /usr/local/bin. Returns 1 with UPDATE_ERR set
+# when it cannot be replaced, or should not be.
 find_self() {
     local dir rc=0
-    UPDATE_ERR=""
+    UPDATE_ERR="" NEED_SUDO=0
     SELF=$(readlink -f -- "${BASH_SOURCE[0]}") || SELF=""
     dir=${SELF%/*}
     if [[ ! -f $SELF ]]; then
@@ -2705,7 +2857,11 @@ find_self() {
         ((rc == 1)) || UPDATE_ERR="$SELF is part of a git checkout; update it with git pull"
     fi
     if [[ -z $UPDATE_ERR && ! -w ${dir:-/} ]]; then
-        UPDATE_ERR="no permission to replace $SELF"
+        if ((EUID != 0)) && command -v sudo >/dev/null 2>&1; then
+            NEED_SUDO=1
+        else
+            UPDATE_ERR="no permission to replace $SELF"
+        fi
     fi
     [[ -z $UPDATE_ERR ]]
 }
@@ -2717,12 +2873,10 @@ blob_id() {
     { printf 'blob %s\0' "$(($(wc -c <"$1")))"; cat -- "$1"; } | "$tool" | cut -c 1-40
 }
 
-# install_release — replace SELF with release NEW_VERSION. Returns 1 with UPDATE_ERR set and SELF
-# untouched when anything is wrong. The download has to match GitHub's checksum, be valid bash and
-# carry the right version number. The old version stays as SELF.bak. The new one takes its place by
-# a rename, so there is a working script at every moment.
-install_release() {
-    local new="$TMP_DIR/update" sha staged=""
+# fetch_release — download release NEW_VERSION to $TMP_DIR/update and check it: it has to match
+# GitHub's checksum, be valid bash and carry the right version number. Returns 1 with UPDATE_ERR set.
+fetch_release() {
+    local new="$TMP_DIR/update" sha
     if ! GH_HOST=github.com api GET "repos/$PROJECT/contents/harden-github?ref=v$NEW_VERSION"; then
         UPDATE_ERR="download of version $NEW_VERSION failed: $(api_err)"
         return 1
@@ -2737,16 +2891,32 @@ install_release() {
         UPDATE_ERR="release $NEW_VERSION does not contain a valid script; nothing was changed"
         return 1
     fi
-    # cp -p first: the new file gets the permissions of the old one.
-    if staged=$(mktemp "${SELF%/*}/.harden-github.XXXXXX" 2>/dev/null) && {
-        cp -p -- "$SELF" "$staged" && cat -- "$new" >"$staged" &&
-            cp -p -- "$SELF" "$SELF.bak" && mv -f -- "$staged" "$SELF"
-    } 2>/dev/null; then
-        return 0
+}
+
+# Replaces file $2 with the content of $1. The new file gets the owner and permissions of the old one
+# (cp -p first), the old version stays as $2.bak, and the swap is a rename, so there is a working
+# script at every moment. A program of its own, because this is all that may have to run as root.
+# shellcheck disable=SC2016  # expanded by the shell that runs it
+readonly SWAP_SH='
+set -e
+staged=$(mktemp "${2%/*}/.harden-github.XXXXXX")
+trap '\''rm -f -- "$staged"'\'' EXIT
+cp -p -- "$2" "$staged"
+cat -- "$1" >"$staged"
+cp -p -- "$2" "$2.bak"
+mv -f -- "$staged" "$2"'
+
+# swap_release — put the download in the place of SELF, with sudo if NEED_SUDO. Returns 1 with
+# UPDATE_ERR set and SELF untouched when that fails.
+swap_release() {
+    local new="$TMP_DIR/update"
+    local -a as_root=()
+    ((!NEED_SUDO)) || as_root=(sudo --)
+    if ! "${as_root[@]}" "$BASH" -c "$SWAP_SH" harden-github "$new" "$SELF" ||
+        [[ $(blob_id "$SELF") != "$(blob_id "$new")" ]]; then
+        UPDATE_ERR="could not replace $SELF; it was not changed"
+        return 1
     fi
-    [[ -z $staged ]] || rm -f -- "$staged"
-    UPDATE_ERR="could not write to ${SELF%/*}; $SELF was not changed"
-    return 1
 }
 
 # version_text — set REPLY to how this version compares to the newest release.
@@ -2770,7 +2940,9 @@ run_update() {
     echo "What is new: $PROJECT_URL/releases/tag/v$NEW_VERSION"
     ((!DRY_RUN)) || return 0
     find_self || die "$UPDATE_ERR"
-    install_release || die "$UPDATE_ERR"
+    fetch_release || die "$UPDATE_ERR"
+    ((!NEED_SUDO)) || echo "Only root may change ${SELF%/*}, so sudo is needed to replace the script there."
+    swap_release || die "$UPDATE_ERR"
     echo "Updated $SELF. The old version is $SELF.bak"
 }
 
@@ -3663,11 +3835,23 @@ tui_update() {
     fi
     top_wrap "It replaces $SELF"
     top_wrap "The old version is kept as $SELF.bak"
+    ((!NEED_SUDO)) || top_wrap "Only root may change ${SELF%/*}: sudo may ask for your password."
     L_TOP+=("" " harden-github then starts again. Your selection on the main screen is lost.")
     tui_choose 0 "Update and restart" "Not now"
     [[ $REPLY == 0 ]] || return 0
     tui_message "Installing version $NEW_VERSION…"
-    if ! install_release 2>/dev/null; then
+    if fetch_release 2>/dev/null; then
+        # sudo needs the normal screen to ask for the password.
+        if ((NEED_SUDO)); then
+            tui_leave
+            echo "Replacing $SELF with version $NEW_VERSION:"
+            swap_release || true
+            tui_enter
+        else
+            swap_release 2>/dev/null || true
+        fi
+    fi
+    if [[ -n $UPDATE_ERR ]]; then
         L_TOP=()
         top_wrap "$UPDATE_ERR"
         tui_choose 0 "OK"

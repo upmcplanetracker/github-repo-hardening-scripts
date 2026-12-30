@@ -27,7 +27,9 @@ Quick start
 | `./harden-github` | **applies** the baseline to **all** your repositories |
 | `./harden-github --dependabot --codeql` | **applies** the baseline, Dependabot and CodeQL to all of them |
 
-Add `--repo OWNER/NAME` to work on one repository, and `--output ~/logs/` to keep the output in a text file. To get the newest release, use *Update* in the menus or `--update`.
+Add `--repo OWNER/NAME` to work on one repository, and `--output ~/logs/` to keep the output in a text file.
+
+To run it from anywhere, move it to a directory in your `PATH`, such as `~/.local/bin` or `/usr/local/bin`. *Update* in the menus, or `--update`, installs the newest release wherever the script is.
 
 Dependabot and CodeQL
 ---------------------
