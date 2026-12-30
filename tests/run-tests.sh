@@ -7,6 +7,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SCRIPT="$ROOT/harden-github"
 PASS=0 FAIL=0
 T="" OUT="" RC=0
+SCRIPT_ARGS=()                   # extra arguments for interrupt()
 # Minimal protection response that satisfies the baseline.
 COMPLIANT='{"enforce_admins":{"enabled":true},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}'
 
@@ -59,6 +60,17 @@ route() {
 # seq_route METHOD PATH STATUS BODY — append a response (served in order after earlier ones).
 seq_route() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$T/routes"; }
 
+# tree PATH... — files on the default branch, as the git trees API lists them. "x:PATH" = executable.
+tree() {
+    route GET 'repos/o/r/git/trees/main?recursive=1' 200 "$(printf '%s\n' "$@" | jq -Rnc '{truncated: false, tree: [
+        inputs | select(. != "") | {type: "blob", mode: (if startswith("x:") then "100755" else "100644" end), path: ltrimstr("x:")}]}')"
+}
+
+# file PATH TEXT — contents of a file on the default branch.
+file() {
+    route GET "repos/o/r/contents/$1?ref=main" 200 "$(jq -nc --arg t "$2" '{sha: "0ld", content: ($t + "\n" | @base64)}')"
+}
+
 run() {
     OUT=$(PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" "$SCRIPT" "$@" 2>&1)
     RC=$?
@@ -84,6 +96,12 @@ check() {
 
 # body_of METHOD PATH — JSON body of the first call to METHOD PATH.
 body_of() { awk -v k="$1 $2 " 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$T/calls"; }
+
+# committed PATH — text of the file sent in the first commit to PATH.
+committed() { body_of PUT "repos/o/r/contents/$1" | jq -r '.content | @base64d'; }
+
+# events TEXT — the lines of a workflow's "on:" block.
+events() { awk '/^on:/ { on = 1; next } on && /^$/ { exit } on' <<<"$1"; }
 
 # ---------------------------------------------------------------------------
 TEST="compliant repo with --all makes no writes"
@@ -180,7 +198,7 @@ TEST="lost contents PUT response does not double-commit or false-fail"
 setup
 route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 404 '{"message":"Not Found"}'
 seq_route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 200 '{"name":"dependabot.yml"}'
-route GET 'repos/o/r/contents/.github/workflows?ref=main' 200 '[{"name":"ci.yml"}]'
+tree .github/workflows/ci.yml
 seq_route PUT repos/o/r/contents/.github/dependabot.yml 000 ''
 seq_route PUT repos/o/r/contents/.github/dependabot.yml 422 '{"message":"Invalid request. \"sha\" wasn'"'"'t supplied."}'
 run --dependabot
@@ -189,8 +207,9 @@ check "reported present" grep -q "dependabot.yml already present" <<<"$OUT"
 check "two PUT attempts only" test "$(calls_matching '^PUT repos/o/r/contents')" -eq 2
 teardown
 
-TEST="dependabot.yml skipped when there are no workflows"
+TEST="dependabot.yml skipped when there is nothing to update"
 setup
+tree README.md nts-top
 route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 404 '{"message":"Not Found"}'
 run --dependabot
 check "exit 0" test "$RC" -eq 0
@@ -335,7 +354,7 @@ interrupt() {
     local pid sent
     echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"
     # Background jobs start with SIGINT ignored, which bash cannot trap; restore the default.
-    PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" setsid env --default-signal=INT "$SCRIPT" >"$T/out" 2>&1 &
+    PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" setsid env --default-signal=INT "$SCRIPT" "${SCRIPT_ARGS[@]}" >"$T/out" 2>&1 &
     pid=$!
     for _ in $(seq 100); do grep -q private-vulnerability "$T/calls" && break; command -p sleep 0.1; done
     sent=$SECONDS
@@ -481,7 +500,7 @@ seq_route GET repos/o/r/branches/main/protection 500 '{"message":"Server Error"}
 route PUT repos/o/r/branches/main/protection 200 '{}'
 run
 check "exit 1" test "$RC" -eq 1
-check "rules printed" grep -q 'rules to keep: .*"context":"ci"' <<<"$OUT"
+check "rules printed" grep -q 'rules before this change: .*"context":"ci"' <<<"$OUT"
 teardown
 
 # --- Partial responses, false success ----------------------------------------------------------
@@ -519,7 +538,7 @@ TEST="dependabot.yml committed although every response was lost"
 setup
 route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 404 '{"message":"Not Found"}'
 seq_route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 200 '{"name":"dependabot.yml"}'
-route GET 'repos/o/r/contents/.github/workflows?ref=main' 200 '[{"name":"ci.yml"}]'
+tree .github/workflows/ci.yml
 route PUT repos/o/r/contents/.github/dependabot.yml 000 ''
 run --dependabot
 check "exit 0" test "$RC" -eq 0
@@ -685,6 +704,428 @@ setup; run --version
 check "exit 0" test "$RC" -eq 0
 check "version" grep -Eq '^harden-github [0-9]+\.[0-9]+\.[0-9]+$' <<<"$OUT"
 check "no API call" test ! -s "$T/calls"
+teardown
+
+# --- Login ---------------------------------------------------------------------------------------
+TEST="no login is reported at once"
+setup; touch "$T/logged_out"; run
+check "exit 2" test "$RC" -eq 2
+check "says how to log in" grep -q "not logged in to GitHub.*gh auth login" <<<"$OUT"
+check "no retries" test "$(calls_matching .)" -eq 1
+teardown
+
+# --- Text file -------------------------------------------------------------------------------------
+TEST="--output"
+setup; mkdir "$T/out dir"
+run --output "$T/out dir"
+f=$(ls "$T/out dir")
+check "exit 0" test "$RC" -eq 0
+check "automatic name with underscores only" grep -Eq '^harden_github_[0-9]{4}_[0-9]{2}_[0-9]{2}_[0-9]{6}\.txt$' <<<"$f"
+check "says where" grep -qF "Output saved to $T/out dir/$f" <<<"$OUT"
+check "same text as on screen" test "$(sed 1d "$T/out dir/$f")" = "$(sed '$d' <<<"$OUT")"
+check "readable by the owner only" test "$(stat -c %a "$T/out dir/$f")" = 600
+run -o "$T/my report"
+run -o "$T/my report"
+check "spaces in a file name become underscores" test -s "$T/my_report.txt"
+check "a second run is appended" test "$(grep -c '^=== harden-github ' "$T/my_report.txt")" -eq 2
+teardown
+setup; run --output="$T/none/x.txt"
+check "missing directory: exit 2" test "$RC" -eq 2
+check "missing directory: no call" test ! -s "$T/calls"
+run --output=
+check "empty value: exit 2" test "$RC" -eq 2
+teardown
+setup
+# shellcheck disable=SC2088  # literally, as after --output=
+HOME=$T run -o "~/home.txt"
+check "~ is the home directory" test -s "$T/home.txt"
+route GET repos/o/r/private-vulnerability-reporting 502 '{"message":"Bad Gateway"}'
+run -o "$T/err"
+check "messages on stderr are in the file too" grep -q "retry 1/3" "$T/err.txt"
+check "exit code of the run is kept" test "$RC" -eq 1
+teardown
+
+TEST="--output of an interrupted run is complete"
+setup
+SCRIPT_ARGS=(-o "$T/log.txt"); interrupt TERM group; SCRIPT_ARGS=()
+check "exit 130" test "$RC" -eq 130
+check "summary on screen" grep -q "INTERRUPTED while processing: o/r" <<<"$OUT"
+check "summary in the file" grep -q "INTERRUPTED while processing: o/r" "$T/log.txt"
+teardown
+
+# --- Link to a changed repository ------------------------------------------------------------------
+TEST="web address under a changed repository"
+setup; run
+check "not when nothing changed" test "$(grep -c "↳" <<<"$OUT")" -eq 0
+route GET repos/o/r 200 "$(repo_json '.html_url = "https://git.example.com/o/r"')"
+route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
+run --dry-run
+check "dry run: shown for what would change" grep -q "↳ https://git.example.com/o/r" <<<"$OUT"
+rm -rf "$T/count"
+seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
+route PUT repos/o/r/private-vulnerability-reporting 204 ''
+run
+check "after a change, directly above the summary" test "$(grep -B1 -m1 '^=====' <<<"$OUT" | head -n 1)" = "  ↳ https://git.example.com/o/r"
+teardown
+setup
+route GET repos/o/r 200 "$(repo_json '.html_url = "https://x\u001b[31m"')"
+route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
+seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
+route PUT repos/o/r/private-vulnerability-reporting 204 ''
+route GET repos/o/r/immutable-releases 500 '{"message":"Server Error"}'
+run --immutable-releases
+check "shown although a later step failed; odd address replaced" grep -q "↳ https://github.com/o/r$" <<<"$OUT"
+check "exit 1" test "$RC" -eq 1
+teardown
+
+# --- dependabot.yml --------------------------------------------------------------------------------
+TEST="dependabot.yml covers what the repository uses"
+setup
+route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 404 '{"message":"Not Found"}'
+route PUT repos/o/r/contents/.github/dependabot.yml 201 '{}'
+tree .github/workflows/ci.yml Dockerfile web/package.json web/package-lock.json web/packages/a/package.json \
+    web/node_modules/x/package.json a/requirements.txt b/requirements-dev.txt go.mod Cargo.toml Cargo.lock crates/x/Cargo.toml docs/compose.yaml
+run --dependabot
+y=$(committed .github/dependabot.yml)
+check "exit 0" test "$RC" -eq 0
+check "ecosystems" test "$(sed -n 's/.*package-ecosystem: "\(.*\)"/\1/p' <<<"$y" | paste -sd ' ' -)" = "npm pip cargo gomod docker docker-compose github-actions"
+check "lock file decides, node_modules ignored" test "$(grep -A1 '"npm"' <<<"$y" | tail -n 1)" = '    directory: "/web"'
+check "several directories" test "$(grep -A3 '"pip"' <<<"$y" | tail -n 3 | tr -d '\n')" = '    directories:      - "/a"      - "/b"'
+check "one block of settings per ecosystem" test "$(grep -c 'default-days: 7' <<<"$y")" -eq 7
+check "malware alerts: link to the switch" grep -q "malware alerts: .*github.com/o/r/settings/security_analysis" <<<"$OUT"
+teardown
+setup
+route GET 'repos/o/r/contents/.github/dependabot.yml?ref=main' 404 '{"message":"Not Found"}'
+route GET 'repos/o/r/git/trees/main?recursive=1' 200 '{"truncated":true,"tree":[{"type":"blob","mode":"100644","path":"Dockerfile"}]}'
+run --dependabot --ci auto --trivy
+check "incomplete file list: exit 1" test "$RC" -eq 1
+check "incomplete file list: nothing written" test -z "$(writes)"
+teardown
+
+# --- CI --------------------------------------------------------------------------------------------
+CI=.github/workflows/ci.yml
+TEST="--ci chooses the trigger"
+setup
+tree Dockerfile package-lock.json
+route PUT "repos/o/r/contents/$CI" 201 '{}'
+run --ci auto
+y=$(committed "$CI")
+check "container: exit 0" test "$RC" -eq 0
+check "container: only on release" test "$(events "$y" | tr -d ' \n')" = "release:types:[published]"
+check "container: publishes" grep -q "podman push" <<<"$y"
+check "actions are pinned" test "$(grep 'uses:' <<<"$y" | grep -cvE '@[0-9a-f]{40} # v')" -eq 0
+: >"$T/calls"
+run --ci push
+y=$(committed "$CI")
+check "push: pull requests and default branch" test "$(events "$y" | tr -d ' \n')" = 'pull_request:push:branches:["main"]workflow_dispatch:'
+check "push: builds, does not publish" test "$(grep -c "podman build" <<<"$y") $(grep -c "podman push\|packages: write" <<<"$y")" = "1 0"
+: >"$T/calls"
+tree x:tool README.md
+run --ci auto
+y=$(committed "$CI")
+check "no container: on push" grep -q "branches: \[\"main\"\]" <<<"$y"
+check "no container: checks scripts" grep -q "shellcheck" <<<"$y"
+: >"$T/calls"
+run --ci release
+check "release for any repository" test "$(events "$(committed "$CI")" | tr -d ' \n')" = "release:types:[published]"
+: >"$T/calls"
+tree README.md
+run --ci auto
+check "nothing to check: nothing written" test -z "$(writes)"
+teardown
+
+TEST="--ci leaves existing workflows alone"
+setup
+tree Dockerfile .github/workflows/build.yml
+run --ci push
+check "exit 0" test "$RC" -eq 0
+check "no writes" test -z "$(writes)"
+check "says so" grep -q "workflows already present (build.yml)" <<<"$OUT"
+run --ci sometimes
+check "unknown mode: exit 2" test "$RC" -eq 2
+teardown
+
+TEST="workflow scope missing"
+setup
+tree Dockerfile
+echo "repo, security_events" >"$T/scopes"
+run --ci auto
+check "exit 1" test "$RC" -eq 1
+check "says what to do" grep -q "gh auth refresh --scopes workflow" <<<"$OUT"
+check "no writes" test -z "$(writes)"
+teardown
+
+TEST="a branch that needs pull requests gets one"
+setup
+tree x:tool
+route GET repos/o/r/branches/main 200 '{"name":"main","commit":{"sha":"abc"}}'
+route PUT "repos/o/r/contents/$CI" 409 '{"message":"Could not update file: Changes must be made through a pull request."}'
+seq_route PUT "repos/o/r/contents/$CI" 201 '{}'
+route GET 'repos/o/r/pulls?state=open&head=o%3Aharden-github%2Fci.yml' 200 '[]'
+route POST repos/o/r/git/refs 201 '{}'
+route POST repos/o/r/pulls 201 '{"html_url":"https://github.com/o/r/pull/5"}'
+run --ci auto
+check "exit 0" test "$RC" -eq 0
+check "branch from the head commit" test "$(body_of POST repos/o/r/git/refs)" = '{"ref":"refs/heads/harden-github/ci.yml","sha":"abc"}'
+check "committed there" test "$(grep "^PUT repos/o/r/contents/$CI " "$T/calls" | tail -n 1 | grep -c '"branch":"harden-github/ci.yml"')" -eq 1
+check "link shown" grep -q "opened https://github.com/o/r/pull/5" <<<"$OUT"
+rm -rf "$T/count"; : >"$T/calls"
+route GET 'repos/o/r/pulls?state=open&head=o%3Aharden-github%2Fci.yml' 200 '[{"html_url":"https://github.com/o/r/pull/5"}]'
+run --ci auto
+check "no second pull request" test "$(calls_matching '^POST')" -eq 0
+teardown
+
+# --- Trivy -----------------------------------------------------------------------------------------
+TRIVY=.github/workflows/trivy.yml
+TEST="--trivy runs when the CI runs"
+for case in "push:|on:§  pull_request:§  push:§    branches: [main]" "release:|on:§  release:§    types: [published]" \
+    "release:|on:§  push:§    tags: [\"v*\"]" "push:|on: [push, pull_request]" "push:|\"on\": push"; do
+    setup
+    tree Dockerfile "$CI"
+    file "$CI" "$(tr '§' '\n' <<<"${case#*|}")"$'\njobs:'
+    route PUT "repos/o/r/contents/$TRIVY" 201 '{}'
+    run --trivy
+    y=$(events "$(committed "$TRIVY")")
+    check "exit 0 for ${case#*|}" test "$RC" -eq 0
+    check "${case%%|*} for ${case#*|}" grep -q "^  ${case%%|*}" <<<"$y"
+    check "not weekly" test "$(grep -c schedule <<<"$y")" -eq 0
+    teardown
+done
+
+TEST="--trivy-weekly"
+setup
+tree Dockerfile "$CI"
+file "$CI" $'on:\n  release:\n    types: [published]\njobs:\n  a:\n    steps:\n      - uses: aquasecurity/trivy-action@0'
+route PUT "repos/o/r/contents/$TRIVY" 201 '{}'
+run --trivy --trivy-weekly
+y=$(events "$(committed "$TRIVY")")
+check "scan at release already there" grep -q "Trivy already scans in ci.yml" <<<"$OUT"
+check "only the weekly scan is added" test "$(grep -c '^  schedule:' <<<"$y") $(grep -c '^  \(push\|release\)' <<<"$y")" = "1 0"
+own=$(committed "$TRIVY" | sed 's/v7.0.1/v9.9.9/')
+teardown
+setup
+tree README.md "$TRIVY"
+file "$TRIVY" "$own"
+route PUT "repos/o/r/contents/$TRIVY" 200 '{}'
+run --trivy
+y=$(committed "$TRIVY")
+check "own file: replaced by blob id" test "$(body_of PUT "repos/o/r/contents/$TRIVY" | jq -r .sha)" = 0ld
+check "own file: trigger added, weekly kept" test "$(events "$y" | grep -c '^  \(push\|schedule\)')" -eq 2
+check "own file: the rest is untouched" test "$(sed '1,/^permissions/d' <<<"$y")" = "$(sed '1,/^permissions/d' <<<"$own")"
+teardown
+
+# --- Strict ----------------------------------------------------------------------------------------
+TEST="--all does not include --strict, --ci or --trivy"
+setup; run --all
+check "no such calls" test "$(calls_matching 'rulesets|git/trees|actions/permissions ')" -eq 0
+teardown
+
+TEST="--require-pr"
+setup
+route GET repos/o/r/branches/main/protection 200 "$COMPLIANT"
+seq_route GET repos/o/r/branches/main/protection 200 "$(jq -c '.required_pull_request_reviews = {"required_approving_review_count":0}' <<<"$COMPLIANT")"
+route PUT repos/o/r/branches/main/protection 200 '{}'
+run --require-pr
+b=$(body_of PUT repos/o/r/branches/main/protection)
+check "exit 0" test "$RC" -eq 0
+check "no approval needed" jq -e '.required_pull_request_reviews.required_approving_review_count == 0 and .enforce_admins' <<<"$b"
+teardown
+setup
+route GET repos/o/r/branches/main/protection 200 "$(jq -c '.required_pull_request_reviews = {"required_approving_review_count":2}' <<<"$COMPLIANT")"
+run --require-pr
+check "existing review rule stays" test -z "$(writes)"
+teardown
+
+TEST="--pin-actions"
+setup
+tree "$CI"
+route GET repos/o/r/actions/permissions 200 '{"enabled":true,"allowed_actions":"all","sha_pinning_required":false}'
+file "$CI" $'jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n      - uses: ./local\n      - uses: a/b@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7'
+run --pin-actions
+check "unpinned action: not turned on" test -z "$(writes)"
+check "unpinned action: named" grep -q "pin these actions first: actions/checkout@v4$" <<<"$OUT"
+file "$CI" $'      - uses: a/b@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7'
+rm -rf "$T/count"
+seq_route GET repos/o/r/actions/permissions 200 '{"enabled":true,"allowed_actions":"all","sha_pinning_required":true}'
+route PUT repos/o/r/actions/permissions 204 ''
+run --pin-actions
+check "all pinned: exit 0" test "$RC" -eq 0
+check "other settings kept" test "$(body_of PUT repos/o/r/actions/permissions)" = '{"enabled":true,"allowed_actions":"all","sha_pinning_required":true}'
+teardown
+
+TEST="--protect-tags"
+RS='repos/o/r/rulesets?per_page=100'
+setup
+route GET "$RS" 200 '[]'
+seq_route GET "$RS" 200 '[{"id":7,"name":"harden-github: protect version tags","target":"tag","enforcement":"active"}]'
+route POST repos/o/r/rulesets 201 '{}'
+run --protect-tags
+check "exit 0" test "$RC" -eq 0
+check "rules" jq -e '.target == "tag" and ([.rules[].type] == ["deletion","non_fast_forward","update"])' <<<"$(body_of POST repos/o/r/rulesets)"
+: >"$T/calls"
+route GET "$RS" 200 '[{"id":3,"name":"mine","target":"tag","enforcement":"active"}]'
+run --protect-tags
+check "own ruleset of the user stays" test -z "$(writes)"
+route GET "$RS" 403 '{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}'
+run --protect-tags
+check "not on this plan: notice" grep -Eq "Compliant with notices: +1" <<<"$OUT"
+teardown
+
+# --- Status ----------------------------------------------------------------------------------------
+TEST="--status"
+setup
+tree "$CI"
+file "$CI" $'on:\n  push:\n    branches: [main]\n  # comment\n  schedule:\n    - cron: "1 1 * * 1"\njobs:'
+route GET repos/o/r/vulnerability-alerts 404 '{"message":"disabled"}'
+route GET repos/o/r/actions/permissions 200 '{"enabled":true,"sha_pinning_required":false}'
+route GET "$RS" 200 '[]'
+run --status
+check "exit 0" test "$RC" -eq 0
+check "reads only" test -z "$(writes)"
+check "on" grep -Fq "[x] Secret scanning" <<<"$OUT"
+check "off" grep -Fq "[ ] Dependabot alerts" <<<"$OUT"
+check "shows when workflows run" grep -Eq "\[x\] CI runs on every push .*ci.yml: push, schedule" <<<"$OUT"
+check "link" grep -q "↳ https://github.com/o/r" <<<"$OUT"
+route GET repos/o/r/vulnerability-alerts 500 '{"message":"Server Error"}'
+run --status
+check "unreadable is not off" grep -Fq "[?] Dependabot alerts" <<<"$OUT"
+check "unreadable: exit 1" test "$RC" -eq 1
+run --status --codeql
+check "not together with changes" test "$RC" -eq 2
+teardown
+
+# --- TUI -------------------------------------------------------------------------------------------
+# Driven through a pseudo-terminal made by script(1).
+TEST="--tui without a terminal"
+setup; run --tui </dev/null
+check "exit 2" test "$RC" -eq 2
+check "no call" test ! -s "$T/calls"
+teardown
+
+# tui_start ARGS... — start the TUI in a 100x30 terminal. Its screen goes to $T/screen, tui_keys types.
+# (Background jobs start with SIGINT ignored, see interrupt.)
+tui_start() {
+    mkfifo "$T/keys"
+    : >"$T/screen"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" TERM=xterm TUI_SCRIPT=$SCRIPT TUI_ARGS="$*" \
+        env --default-signal=INT script -qefc 'stty rows 30 cols 100; "$TUI_SCRIPT" --tui $TUI_ARGS; echo "exit=$?"' "$T/screen" \
+        <"$T/keys" >/dev/null 2>&1 &
+    TUI_PID=$!
+    exec {TUI_FD}>"$T/keys"
+    SEEN=0
+}
+
+# tui_wait TEXT — wait until TEXT is drawn after the last key; on timeout, fail the check using it.
+tui_wait() {
+    local i
+    for ((i = 0; i < 100; i++)); do
+        if grep -aqF -- "$1" < <(tail -c "+$((SEEN + 1))" "$T/screen"); then return 0; fi
+        command -p sleep 0.1
+    done
+    OUT="waited for: $1"$'\n'$(tail -c "+$((SEEN + 1))" "$T/screen" | sed 's/\x1b\[[0-9;?]*[A-Za-z]/ /g' | tail -c 1500)
+    return 1
+}
+
+# tui_keys KEY... — type; what is drawn before this does not count for the next tui_wait.
+tui_keys() {
+    SEEN=$(stat -c %s "$T/screen")
+    printf '%b' "$@" >&"$TUI_FD"
+}
+# tui_stop — end of the test; a TUI that has not quit by now is killed instead of waited for.
+tui_stop() {
+    local i
+    for ((i = 0; i < 30; i++)); do
+        kill -0 "$TUI_PID" 2>/dev/null || break
+        command -p sleep 0.1
+    done
+    kill "$TUI_PID" 2>/dev/null
+    exec {TUI_FD}>&-
+    wait "$TUI_PID" 2>/dev/null || true
+}
+DOWN='\e[B' ENTER='\r' SPACE=' '
+
+TEST="TUI: select, preview, apply"
+setup
+route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
+route PUT repos/o/r/private-vulnerability-reporting 204 ''
+tui_start -o "$T"
+check "starts" tui_wait "none selected"
+top=$(grep -aoP -m1 '\e\[1;1H\e\[K\e\[7m\K[^\e]+' "$T/screen" | head -n 1)
+check "project address ends at the right edge of the first line" \
+    test "${#top}:${top##* }" = "100:https://github.com/upmcplanetracker/github-repo-hardening-scripts"
+check "login shown" grep -aq "Logged in to github.com as tester" "$T/screen"
+tui_keys "$ENTER"; check "repositories dropdown" tui_wait "[ ] o/r"
+tui_keys "$SPACE"; check "select" tui_wait "[x] o/r"
+tui_keys "$ENTER"; check "one selected" tui_wait "[ o/r "
+tui_keys "$DOWN" "$ENTER"; check "flags dropdown" tui_wait "[ ] --dependabot"
+tui_keys "$DOWN" "$DOWN" "$DOWN" "$SPACE" "$ENTER"; check "flag chosen" tui_wait "[ --immutable-releases "
+tui_keys "$DOWN" "$DOWN" "$ENTER"; check "preview runs" tui_wait "Preview for 1 repositories (nothing is changed): done"
+check "preview writes nothing" test -z "$(writes)"
+tui_keys "$ENTER"; check "back" tui_wait "Flags"
+seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
+rm -rf "$T/count"
+tui_keys "$DOWN" "$ENTER"; check "asks first" tui_wait "Apply to 1 repositories"
+check "nothing written before the answer" test -z "$(writes)"
+tui_keys "$ENTER"; check "apply runs" tui_wait "Applying to 1 repositories: done"
+check "written" test "$(writes)" = "PUT repos/o/r/private-vulnerability-reporting "
+check "link to the repository" grep -aq "↳ https://github.com/o/r" "$T/screen"
+tui_keys "$ENTER"; tui_wait "Flags" || true
+tui_keys q; check "quits, exit 0" tui_wait "exit=0"
+check "terminal given back" tui_wait $'\e[?1049l'
+tui_stop
+check "output in text files" test "$(cat "$T"/harden_github_*.txt | grep -c '^Authenticated as tester')" -eq 2
+check "temp dir removed" test -z "$(find "$T" -maxdepth 1 -name 'harden-github.*')"
+teardown
+
+TEST="TUI: browse and turn a setting off"
+setup
+tree README.md
+route GET repos/o/r/actions/permissions 200 '{"enabled":true,"sha_pinning_required":false}'
+route GET "$RS" 200 '[]'
+tui_start
+tui_wait "none selected"
+tui_keys "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$ENTER"; check "browse" tui_wait "Browse: choose a repository"
+tui_keys "$ENTER"; check "settings" tui_wait "[x] Immutable releases"
+check "address of the repository" grep -aq " https://github.com/o/r" "$T/screen"
+tui_keys "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$SPACE"; check "marked" tui_wait "will be turned off"
+tui_keys "$ENTER"; check "asks, back is preselected" tui_wait "> Back"
+check "names it" tui_wait "Turn OFF: Immutable releases"
+tui_keys "$ENTER"; check "back keeps the mark" tui_wait "will be turned off"
+check "nothing written yet" test -z "$(writes)"
+route DELETE repos/o/r/immutable-releases 204 ''
+route GET repos/o/r/immutable-releases 404 '{"message":"Not Found"}'
+tui_keys "$ENTER"; tui_wait "> Back"
+tui_keys '\e[A' "$ENTER"; check "applied" tui_wait "immutable releases turned off"
+check "one write" test "$(writes)" = "DELETE repos/o/r/immutable-releases "
+tui_wait "Changing o/r: done" || true
+tui_keys "$ENTER"; check "read again" tui_wait "[ ] Immutable releases"
+tui_keys '\x03'; check "Ctrl-C quits" tui_wait "exit=130"
+tui_stop
+teardown
+
+TEST="TUI: no login"
+setup; touch "$T/logged_out"
+tui_start
+check "says so and offers the login" tui_wait "Log in now"
+rm "$T/logged_out"
+tui_keys "$DOWN" "$ENTER"; check "try again works" tui_wait "none selected"
+tui_keys q; tui_wait "exit=0"
+tui_stop
+teardown
+
+TEST="TUI: Ctrl-C stops a job, not the TUI"
+setup
+echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"
+tui_start --repo o/r
+tui_wait "[ o/r "
+tui_keys "$DOWN" "$DOWN" "$DOWN" "$ENTER"; tui_wait "secret_scanning_non_provider_patterns already"
+tui_keys '\x03'; check "job stopped with its summary" tui_wait "INTERRUPTED while processing: o/r"
+check "TUI still there" tui_wait ": stopped"
+tui_keys "$ENTER"; check "back to the main screen" tui_wait "Browse"
+tui_keys q; check "exit 0" tui_wait "exit=0"
+tui_stop
+check "temp dir removed" test -z "$(find "$T" -maxdepth 1 -name 'harden-github.*')"
 teardown
 
 echo "passed: $PASS  failed: $FAIL"

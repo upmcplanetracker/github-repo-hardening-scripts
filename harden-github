@@ -7,7 +7,7 @@
 #   * secret scanning, push protection, validity checks, non-provider patterns
 #   * private vulnerability reporting (public repositories)
 # Opt-in:
-#   --dependabot  Dependabot alerts, security updates, and a github-actions dependabot.yml
+#   --dependabot  Dependabot alerts, security updates, and a dependabot.yml for what the repository uses
 #   --codeql      CodeQL default setup with the extended query suite
 # Opt-in features are never disabled or rewritten: without the flag they are not touched at
 # all, and with the flag anything already enabled (or an existing dependabot.yml / CodeQL
@@ -16,10 +16,21 @@
 #                 fork PR workflows from all external contributors need approval (public repos)
 #   --immutable-releases
 #                 tag and files of releases published from now on cannot be changed
+#   --ci MODE     a CI workflow for repositories without one, run on every push or only on releases
+#   --trivy, --trivy-weekly
+#                 a vulnerability scan that runs together with the CI, and/or every week
+#   --strict      require pull requests, lock version tags, require SHA-pinned actions
+# Interfaces:
+#   (default)     command line, no questions asked
+#   --tui         menus: pick repositories and flags, or browse one repository at a time and turn
+#                 single settings on or off (the only place where anything can be turned off)
 #
 # Every setting is read before it is written, so re-runs make no changes to compliant
 # repositories. See docs/CONFIGURATION.md for details. Run with --help for options.
 
+# Repository steps and TUI jobs are called by name (process_repo, tui_job), which ShellCheck cannot see.
+# Subshells get temporary files of their own by changing TMP_DIR and ERR_FILE, on purpose only there.
+# shellcheck disable=SC2317,SC2329,SC2030,SC2031
 set -Eeuo pipefail
 
 # Older ones treat an empty array as an unbound variable (set -u) and crash.
@@ -30,24 +41,29 @@ fi
 
 # gh colours headers and JSON when these are set, even into a pipe, which breaks parsing.
 unset GH_FORCE_TTY CLICOLOR_FORCE
+readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is for gh
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.3.0"
+readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly API_VERSION="2022-11-28"
 readonly MAX_ATTEMPTS=4          # tries per API call (1 + 3 retries)
 readonly MAX_WAIT=300            # longest single back-off, seconds
 readonly API_TIMEOUT=60          # seconds before a hung API call is killed and retried
 readonly LIST_TIMEOUT=300        # same, for the paginated repository listing
 readonly LIST_LIMIT=5000         # gh repo list cap; a warning is printed if reached
+readonly LOGIN_CMD="gh auth login --scopes repo,security_events,workflow"
 
-readonly DEPENDABOT_YML='version: 2
-updates:
-  - package-ecosystem: "github-actions"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-'
+# Actions used by the generated CI workflow. Pinned to a commit, because a tag can be moved.
+readonly USES_CHECKOUT="actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+readonly USES_DEPENDENCY_REVIEW="actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1"
+readonly USES_TRIVY="aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0"
+readonly USES_ATTEST="actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2"
+readonly CI_FILE=".github/workflows/ci.yml"
+readonly CI_MARKER="# Created by harden-github, trigger:"   # followed by push or release
+readonly TRIVY_FILE=".github/workflows/trivy.yml"           # same marker: push or release, weekly
+readonly TAG_RULESET="harden-github: protect version tags"
 
 # ---------------------------------------------------------------------------
 # Per-repository outcomes. Kept clear of the codes jq, gh, timeout and signals use, so a crashed
@@ -61,8 +77,17 @@ DO_DEPENDABOT=0
 DO_CODEQL=0
 DO_ACTIONS=0
 DO_IMMUTABLE=0
+DO_REQUIRE_PR=0
+DO_PROTECT_TAGS=0
+DO_PIN_ACTIONS=0
+DO_STATUS=0
+CI_MODE=""                       # "", auto, push or release
+DO_TRIVY=0
+DO_TRIVY_WEEKLY=0
 DRY_RUN=0
 SKIP_FORKS=0
+TUI=0
+OUTPUT=""                        # --output as typed; OUTPUT_FILE is the resolved file
 OWNER=""
 REPOS=()
 
@@ -77,14 +102,37 @@ Targets (default: every non-archived repository owned by the authenticated user)
 
 Opt-in features (off by default)
   --dependabot        Dependabot alerts + security updates + .github/dependabot.yml
+                      covering every ecosystem found in the repository
   --codeql            CodeQL default setup (extended query suite)
   --actions           read-only GITHUB_TOKEN default, no PR approval by Actions,
                       approval required for fork PR workflows (public repos)
   --immutable-releases
                       lock tag and files of every release published from now on
-  --all               all opt-in features
+  --all               the four options above
+
+CI workflows (off by default, not part of --all). --ci is for repositories that have none:
+  --ci push           run on every pull request and every push to the default branch
+  --ci release        run only when a release is published
+  --ci auto           release if there is a Containerfile/Dockerfile, otherwise push
+  --trivy             Trivy vulnerability scan at the same moment as the repository's CI:
+                      with a release, or on every pull request and push
+  --trivy-weekly      Trivy scan every Monday; for images, of the published one
+
+Stricter hardening (off by default, not part of --all: these can block pushes or workflows)
+  --require-pr        the default branch only changes through pull requests
+  --protect-tags      v* tags cannot be moved or deleted
+  --pin-actions       workflows may only use actions pinned to a full commit SHA
+  --strict            the three options above
+
+Interface
+  --tui               menus instead of a plain run; other options given with it are
+                      preselected (see docs/CONFIGURATION.md)
+  -o, --output PATH   also append the output to a text file. A directory gets a file
+                      named harden_github_DATE_TIME.txt; spaces in a file name
+                      become underscores
 
 Other
+  --status            only list the current settings of the repositories
   -n, --dry-run       read current state and print the changes without making them
   -V, --version       show the version
   -h, --help          show this help
@@ -118,8 +166,20 @@ while (($#)); do
         --actions) DO_ACTIONS=1 ;;
         --immutable-releases) DO_IMMUTABLE=1 ;;
         --all) DO_DEPENDABOT=1 DO_CODEQL=1 DO_ACTIONS=1 DO_IMMUTABLE=1 ;;
+        --ci) need_arg "$1" "${2-}"; CI_MODE=$2; shift ;;
+        --ci=*) need_arg --ci "${1#*=}"; CI_MODE=${1#*=} ;;
+        --trivy) DO_TRIVY=1 ;;
+        --trivy-weekly) DO_TRIVY_WEEKLY=1 ;;
+        --require-pr) DO_REQUIRE_PR=1 ;;
+        --protect-tags) DO_PROTECT_TAGS=1 ;;
+        --pin-actions) DO_PIN_ACTIONS=1 ;;
+        --strict) DO_REQUIRE_PR=1 DO_PROTECT_TAGS=1 DO_PIN_ACTIONS=1 ;;
+        --status) DO_STATUS=1 ;;
         --skip-forks) SKIP_FORKS=1 ;;
         -n | --dry-run) DRY_RUN=1 ;;
+        --tui) TUI=1 ;;
+        -o | --output) need_arg "$1" "${2-}"; OUTPUT=$2; shift ;;
+        --output=*) need_arg --output "${1#*=}"; OUTPUT=${1#*=} ;;
         --owner) need_arg "$1" "${2-}"; set_owner "$2"; shift ;;
         --owner=*) need_arg --owner "${1#*=}"; set_owner "${1#*=}" ;;
         --repo) need_arg "$1" "${2-}"; REPOS+=("$2"); shift ;;
@@ -131,6 +191,11 @@ while (($#)); do
     shift
 done
 
+[[ -z $CI_MODE || $CI_MODE =~ ^(auto|push|release)$ ]] || die "invalid --ci: $CI_MODE (want auto, push or release)"
+if ((DO_STATUS)) && { ((TUI || DO_DEPENDABOT || DO_CODEQL || DO_ACTIONS || DO_IMMUTABLE ||
+    DO_REQUIRE_PR || DO_PROTECT_TAGS || DO_PIN_ACTIONS || DO_TRIVY || DO_TRIVY_WEEKLY)) || [[ -n $CI_MODE ]]; }; then
+    die "--status only reads; it cannot be combined with --tui or options that change settings"
+fi
 [[ -z $OWNER || ${#REPOS[@]} -eq 0 ]] || die "--owner and --repo are mutually exclusive"
 [[ -z $OWNER || $OWNER =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "invalid --owner: $OWNER"
 readonly REPO_RE='^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+$'
@@ -142,8 +207,10 @@ for cmd in gh jq base64 awk sed mktemp; do
     command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
 done
 
-DEPENDABOT_YML_B64=$(printf '%s' "$DEPENDABOT_YML" | base64 | tr -d '\n')
-readonly DEPENDABOT_YML_B64
+if ((TUI)); then
+    command -v stty >/dev/null 2>&1 || die "required command not found: stty"
+    [[ -t 0 && -t 1 && -t 2 && ${TERM:-dumb} != dumb ]] || die "--tui needs an interactive terminal"
+fi
 
 # ---------------------------------------------------------------------------
 # Run state, temp files, signal handling
@@ -154,7 +221,10 @@ ERR_FILE="$TMP_DIR/stderr"
 CURRENT_REPO=""
 INTERRUPTED=0
 SUMMARY_DONE=0
-CHILD=""                         # process group of the repository being processed
+CHILD=""                         # process group of the repository (TUI: the job) being processed
+OUTPUT_FILE="" COPY_PID="" OUT_FD="" ERR_FD=""
+TUI_ON=0                         # 1 while the TUI owns the screen
+TUI_ERR=""                       # where the TUI's last unhandled error happened
 n_ok=0 n_notice=0 n_fail=0 n_skip=0 n_change=0 n_total=0
 FAILED_REPOS=()
 
@@ -166,10 +236,14 @@ summary() {
     local pending=$((n_total - n_ok - n_notice - n_fail - n_skip - n_change))
     echo "=========================================="
     ((INTERRUPTED)) && echo "INTERRUPTED while processing: ${CURRENT_REPO:-<none>} (re-running is safe)"
-    ((DRY_RUN)) && echo "DRY RUN: no changes were made."
-    echo "Compliant:                 $n_ok"
-    echo "Compliant with notices:    $n_notice"
-    ((DRY_RUN)) && echo "Would change:              $n_change"
+    if ((DO_STATUS)); then
+        echo "Read:                      $((n_ok + n_notice))"
+    else
+        ((DRY_RUN)) && echo "DRY RUN: no changes were made."
+        echo "Compliant:                 $n_ok"
+        echo "Compliant with notices:    $n_notice"
+        ((DRY_RUN)) && echo "Would change:              $n_change"
+    fi
     echo "Skipped:                   $n_skip"
     echo "Failed:                    $n_fail"
     if ((${#FAILED_REPOS[@]})); then
@@ -183,9 +257,18 @@ summary() {
 
 # shellcheck disable=SC2317,SC2329  # reached through a trap
 on_exit() {
-    local rc=$?
+    local rc=$? was_tui=$TUI_ON
+    trap '' INT TERM HUP          # a second signal must not cut the clean-up short
+    if ((was_tui)); then
+        [[ -z $CHILD ]] || kill -TERM -- "-$CHILD" 2>/dev/null || true
+        tui_leave || true
+    fi
     rm -rf "$TMP_DIR"            # first: printing fails if the reader of our output has gone away
     summary || true
+    close_output || true
+    if ((was_tui && rc != 0 && rc != 130)); then
+        echo "harden-github: the TUI stopped unexpectedly (exit $rc${TUI_ERR:+, $TUI_ERR})" >&2 || true
+    fi
     exit "$rc"
 }
 
@@ -204,6 +287,81 @@ on_signal() {
 
 trap on_exit EXIT
 trap on_signal INT TERM HUP
+
+# resolve_output PATH — set OUTPUT_FILE to the text file meant by PATH: leading ~ expanded, automatic
+# name inside a directory, whitespace in the file name as underscores, .txt ending. Directories are
+# taken as they are and must exist. Returns 1 with OUTPUT_ERR set when there is no such directory.
+OUTPUT_ERR=""
+resolve_output() {
+    local path=$1 dir=. name=""
+    # shellcheck disable=SC2088  # a literal ~ is what a quoted argument or a TUI prompt contains
+    case $path in
+        '~') path=$HOME ;;
+        '~/'*) path=$HOME/${path#'~/'} ;;
+    esac
+    if [[ -d $path || $path == */ ]]; then
+        dir=$path
+    else
+        name=${path##*/}
+        [[ $path != */* ]] || dir=${path%/*}/
+    fi
+    [[ -n $name ]] || name=harden_github_$(date +%Y_%m_%d_%H%M%S)
+    name=${name//[[:space:]]/_}
+    [[ ${name,,} == *.txt ]] || name+=.txt
+    if ! dir=$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd); then
+        OUTPUT_ERR="output directory does not exist or is not accessible: ${path%/*}"
+        return 1
+    fi
+    OUTPUT_FILE=${dir%/}/$name
+}
+
+# start_output_file PATH — resolve PATH, create the file if needed (private: it can name private
+# repositories) and append a line that marks this run. Returns 1 with OUTPUT_ERR set on failure.
+start_output_file() {
+    resolve_output "$1" || return 1
+    if ! (umask 077 && printf '=== harden-github %s, %s ===\n' "$VERSION" "$(date '+%Y-%m-%d %H:%M:%S %z')" \
+        >>"$OUTPUT_FILE") 2>/dev/null; then
+        OUTPUT_ERR="cannot write to $OUTPUT_FILE"
+        return 1
+    fi
+}
+
+# copy_output — print stdin and append it to $OUTPUT_FILE. Not tee(1): the one in uutils coreutils 0.8
+# stops after the first write into a pipe. Ignores the signals that stop a run, so that the summary
+# still reaches screen and file. Returns 1 when the file could not be written.
+copy_output() {
+    local line rc=0
+    trap '' INT TERM HUP
+    while IFS= read -r line || [[ -n $line ]]; do
+        printf '%s\n' "$line"
+        printf '%s\n' "$line" 2>/dev/null >>"$OUTPUT_FILE" || rc=1
+    done
+    return "$rc"
+}
+
+# open_output PATH — from here on, copy everything printed (stdout and stderr, in order) to the file.
+open_output() {
+    start_output_file "$1" || die "$OUTPUT_ERR"
+    local fifo="$TMP_DIR/output"
+    mkfifo "$fifo" || die "cannot create a pipe in $TMP_DIR"
+    (copy_output) <"$fifo" &
+    COPY_PID=$!
+    exec {OUT_FD}>&1 {ERR_FD}>&2 >"$fifo" 2>&1
+}
+
+# close_output — end the copy: wait until all of it is written, then say where it is.
+# shellcheck disable=SC2317,SC2329  # reached through a trap
+close_output() {
+    [[ -n $COPY_PID ]] || return 0
+    local pid=$COPY_PID
+    COPY_PID=""
+    exec 1>&"$OUT_FD" 2>&"$ERR_FD"
+    if wait "$pid"; then
+        echo "Output saved to $OUTPUT_FILE"
+    else
+        echo "harden-github: could not write all output to $OUTPUT_FILE" >&2
+    fi
+}
 
 # pause SECONDS — sleep that lets a signal through immediately.
 pause() {
@@ -230,6 +388,7 @@ run_gh() {
 # ---------------------------------------------------------------------------
 REPO_RC=0
 WOULD_CHANGE=0
+CHANGED=0
 ok()     { echo "  ✓ $*"; }
 info()   { echo "  ℹ $*"; }
 notice() { echo "  ⚠ $*"; ((REPO_RC == 1)) || REPO_RC=$RC_NOTICE; }
@@ -241,8 +400,16 @@ applied() {
         echo "  → would change: $*"
         WOULD_CHANGE=1
     else
+        CHANGED=1
         ok "$*"
     fi
+}
+
+# print_link — web address of a repository that was (or, in a dry run, would be) changed. Runs as
+# the EXIT trap of the repository's subshell, so a run that fails or stops half-way shows it too.
+# shellcheck disable=SC2317,SC2329  # reached through a trap
+print_link() {
+    ((!CHANGED && !WOULD_CHANGE)) || echo "  ↳ $R_URL"
 }
 
 # ---------------------------------------------------------------------------
@@ -251,6 +418,7 @@ applied() {
 API_STATUS=000
 API_BODY=""
 API_MSG=""
+API_HEADERS=""
 
 # header_value HEADERS NAME — print the value of header NAME (case-insensitive) or nothing.
 header_value() {
@@ -295,6 +463,7 @@ api() {
     local method=$1 path=$2 body=${3-}
     local attempt=1 raw rc headers wait retry_after remaining reset limited
     if ((DRY_RUN)) && [[ $method != GET ]]; then
+        [[ $path != */contents/* ]] || body=""       # base64; commit_file shows the text
         echo "    [dry-run] $method $path${body:+ $body}"
         API_STATUS=000 API_BODY="" API_MSG=""
         return 0
@@ -314,6 +483,7 @@ api() {
             headers=${raw%%$'\n\n'*}
             [[ $raw != *$'\n\n'* ]] || API_BODY=${raw#*$'\n\n'}
         fi
+        API_HEADERS=$headers
         if [[ $API_STATUS == 2* ]]; then
             if ((rc == 0)) && body_ok "$method"; then
                 return 0
@@ -323,6 +493,10 @@ api() {
         elif ((HAVE_TIMEOUT && (rc == 124 || rc == 137))); then
             API_MSG="no complete response within ${API_TIMEOUT}s"
             API_STATUS=000 API_BODY=""
+        fi
+        # gh's exit code for "authentication required": it has no login to send, so do not retry.
+        if ((rc == 4)) && [[ $API_STATUS == 000 ]]; then
+            API_MSG="gh has no GitHub login" API_STATUS=401
         fi
         [[ -n $API_MSG ]] || API_MSG=$(jq -r '.message // empty' <<<"$API_BODY" 2>/dev/null || true)
         [[ -n $API_MSG ]] || API_MSG=$(tr '\n' ' ' <"$ERR_FILE" | sed 's/ *$//')
@@ -365,6 +539,23 @@ api() {
     done
 }
 
+# check_login — set LOGIN to the authenticated user. Returns 1 with LOGIN_ERR saying what is wrong.
+LOGIN="" LOGIN_ERR="" TOKEN_SCOPES=""
+check_login() {
+    LOGIN="" LOGIN_ERR=""
+    if api GET user; then
+        TOKEN_SCOPES=$(header_value "$API_HEADERS" x-oauth-scopes)   # empty for fine-grained tokens
+        LOGIN=$(jq -r '.login // "?"' <<<"$API_BODY")
+        return 0
+    fi
+    if [[ $API_STATUS == 401 ]]; then
+        LOGIN_ERR="not logged in to GitHub: $API_MSG (run: $LOGIN_CMD)"
+    else
+        LOGIN_ERR="GitHub API unreachable: $(api_err)"
+    fi
+    return 1
+}
+
 # confirm PATH [JQ_FILTER] — re-read PATH after a write until it answers 2xx and JQ_FILTER holds
 # (up to 3 reads, for replication lag). A 2xx on the write alone is not proof: a write redirected
 # with 301/302, as for a renamed repository, is re-sent as a GET and still returns 200.
@@ -397,6 +588,26 @@ put_setting() {
     applied "$1"
 }
 
+# drop_setting DESC PATH — DELETE, confirm that PATH now reads as off (404 or enabled=false), report.
+# The read decides, not the DELETE: a repeated one can answer 404 because the first one worked.
+# Only the TUI's browse screen turns things off.
+drop_setting() {
+    local try
+    if ! api DELETE "$2" && [[ $API_STATUS != 404 ]]; then
+        fail "not done: $1: $(api_err)"
+        return 0
+    fi
+    for try in 1 2 3; do
+        if ((DRY_RUN)) || { ! api GET "$2" && [[ $API_STATUS == 404 ]]; } ||
+            { [[ $API_STATUS == 200 ]] && jq -e '.enabled == false' <<<"$API_BODY" >/dev/null 2>&1; }; then
+            applied "$1"
+            return 0
+        fi
+        ((try == 3)) || pause 2
+    done
+    fail "request accepted but not in effect: $1"
+}
+
 # api_err — "HTTP <code>: <message>" for the last failed call.
 api_err() { echo "HTTP $API_STATUS: $API_MSG"; }
 
@@ -413,7 +624,7 @@ urlenc() { jq -rn --arg s "$1" '$s|@uri'; }
 # ---------------------------------------------------------------------------
 # Per-repository state, filled by load_repo
 # ---------------------------------------------------------------------------
-R="" R_JSON="" R_BRANCH="" R_BRANCH_ENC="" R_PRIVATE="" R_ORG=false R_HAS_BRANCH=0
+R="" R_URL="" R_JSON="" R_BRANCH="" R_BRANCH_ENC="" R_PRIVATE="" R_ORG=false R_HAS_BRANCH=0 R_HEAD=""
 
 # load_repo — read repository metadata; returns RC_SKIP to skip, 1 on failure, 0 to continue.
 load_repo() {
@@ -442,6 +653,8 @@ load_repo() {
         info "$R is now $full_name"
     fi
     R=$full_name
+    R_URL=$(jq -r '.html_url | strings | select(test("^https://[!-~]+$"))' <<<"$R_JSON")
+    [[ -n $R_URL ]] || R_URL="https://${GH_HOST:-github.com}/$R"
     if [[ $archived == true ]]; then
         info "archived (read-only), skipped"
         return "$RC_SKIP"
@@ -457,6 +670,7 @@ load_repo() {
     R_BRANCH_ENC=$(urlenc "$R_BRANCH")
     if api GET "repos/$R/branches/$R_BRANCH_ENC"; then
         R_HAS_BRANCH=1
+        R_HEAD=$(jq -r '.commit.sha? // ""' <<<"$API_BODY")
     elif [[ $API_STATUS == 404 ]]; then
         R_HAS_BRANCH=0
         notice "default branch '$R_BRANCH' does not exist yet (empty repository); branch-level steps skipped"
@@ -517,10 +731,16 @@ def flag($k): (.[$k].enabled // false);
   allow_fork_syncing: flag("allow_fork_syncing")
 }'
 
-# protection_rules JSON — every rule the PUT must preserve, normalised for comparison.
+# "Require a pull request", without asking for anyone's approval (a sole maintainer has nobody to ask).
+readonly PR_RULE_JQ='.required_pull_request_reviews = { dismiss_stale_reviews: false,
+    require_code_owner_reviews: false, required_approving_review_count: 0,
+    require_last_push_approval: false }'
+
+# protection_rules JSON [JQ_FILTER] — every rule the PUT must preserve, normalised for comparison.
+# JQ_FILTER makes the one change that is wanted among them.
 protection_rules() {
     jq -cS --argjson org "$R_ORG" \
-        "[ ($PROTECTION_JQ), (.required_signatures.enabled // false) ]
+        "[ ($PROTECTION_JQ | ${2:-.}), (.required_signatures.enabled // false) ]
          | walk(if type == \"array\" then sort else . end)" <<<"$1"
 }
 
@@ -535,50 +755,65 @@ readonly PROTECTION_SHAPE_JQ='
   ([.enforce_admins, .allow_force_pushes, .allow_deletions]
    | all(type == "object" and (.enabled | type == "boolean")))'
 
-harden_branch_protection() {
-    ((R_HAS_BRANCH)) || return 0
-    local path="repos/$R/branches/$R_BRANCH_ENC/protection" existing body before after
-    if api GET "$path"; then
-        existing=$API_BODY
-        if ! jq -e "$PROTECTION_SHAPE_JQ" <<<"$existing" >/dev/null 2>&1; then
-            fail "unexpected branch protection data from API; nothing changed"
-            return 0
+# fetch_protection PATH — read the default branch's protection into PROTECTION ('{}' = unprotected).
+# Returns RC_NOTICE when the plan does not offer it, 1 when the answer is unclear (PROTECTION_ERR).
+PROTECTION="" PROTECTION_ERR=""
+fetch_protection() {
+    PROTECTION="" PROTECTION_ERR=""
+    if api GET "$1"; then
+        if ! jq -e "$PROTECTION_SHAPE_JQ" <<<"$API_BODY" >/dev/null 2>&1; then
+            PROTECTION_ERR="unexpected branch protection data from API; nothing changed"
+            return 1
         fi
+        PROTECTION=$API_BODY
     elif [[ $API_STATUS == 404 && ${API_MSG,,} == *"not protected"* ]]; then
-        existing='{}'
+        PROTECTION='{}'
     elif plan_limited; then
-        notice "branch protection not available for this repository: $API_MSG"
-        return 0
+        PROTECTION_ERR="branch protection not available for this repository: $API_MSG"
+        return "$RC_NOTICE"
     else
-        fail "read branch protection: $(api_err)"
-        return 0
+        PROTECTION_ERR="read branch protection: $(api_err)"
+        return 1
     fi
-    if jq -e "$PROTECTION_COMPLIANT_JQ" <<<"$existing" >/dev/null; then
-        ok "branch protection on '$R_BRANCH' already compliant"
-        return 0
-    fi
+}
 
-    # Only admin enforcement missing: it has its own endpoint, so no other rule is resent.
-    if jq -e '.allow_force_pushes.enabled == false and .allow_deletions.enabled == false' \
-        <<<"$existing" >/dev/null; then
-        if ! api POST "$path/enforce_admins"; then
-            fail "enforce branch protection for admins: $(api_err)"
-        elif ! confirm "$path" "$PROTECTION_COMPLIANT_JQ"; then
+# write_protection PATH ADMINS FORCE DELETIONS PR DESC — set enforce_admins, allow_force_pushes and
+# allow_deletions (true/false) on top of $PROTECTION, keep every other rule and prove it afterwards.
+# PR: true = require pull requests (existing review rules are kept), false = do not, "" = as it is.
+write_protection() {
+    local path=$1 admins=$2 force=$3 deletions=$4 pr=$5 desc=$6 body old expected after method=POST change=.
+    local narrow=".allow_force_pushes.enabled == $force and .allow_deletions.enabled == $deletions"
+    [[ -z $pr ]] || narrow+=" and (.required_pull_request_reviews != null) == $pr"
+    local want=".enforce_admins.enabled == $admins and $narrow"
+    case $pr in
+        true) change="if .required_pull_request_reviews == null then $PR_RULE_JQ else . end" ;;
+        false) change=".required_pull_request_reviews = null" ;;
+    esac
+
+    # Only admin enforcement differs: it has its own endpoint, so no other rule is resent.
+    if jq -e "$narrow" <<<"$PROTECTION" >/dev/null; then
+        [[ $admins == true ]] || method=DELETE
+        if ! api "$method" "$path/enforce_admins"; then
+            fail "enforce branch protection for admins ($admins): $(api_err)"
+        elif ! confirm "$path" "$want"; then
             fail "branch protection accepted but not in effect on '$R_BRANCH'"
-        else
+        elif [[ $admins == true ]]; then
             applied "branch protection on '$R_BRANCH' now includes admins (other rules not touched)"
+        else
+            applied "branch protection on '$R_BRANCH' no longer includes admins (other rules not touched)"
         fi
         return 0
     fi
 
-    if ! body=$(jq -ce --argjson org "$R_ORG" "$PROTECTION_JQ" <<<"$existing") ||
-        ! before=$(protection_rules "$existing"); then
+    if ! body=$(jq -ce --argjson org "$R_ORG" "($PROTECTION_JQ | $change) + { enforce_admins: $admins,
+            allow_force_pushes: $force, allow_deletions: $deletions }" <<<"$PROTECTION") ||
+        ! old=$(protection_rules "$PROTECTION") || ! expected=$(protection_rules "$PROTECTION" "$change"); then
         fail "could not build branch protection body from existing settings; nothing changed"
         return 0
     fi
     # Shown before the write: if the run dies or cannot verify after it, a re-run sees a
     # compliant branch and any rule the PUT dropped would be gone without a trace.
-    [[ $existing == '{}' ]] || info "branch protection rules to keep: $before"
+    [[ $PROTECTION == '{}' ]] || info "branch protection rules before this change: $old"
     if ! api PUT "$path" "$body"; then
         if plan_limited; then
             notice "branch protection not available for this repository: $API_MSG"
@@ -587,21 +822,55 @@ harden_branch_protection() {
         fi
         return 0
     fi
-    if ! confirm "$path" "$PROTECTION_COMPLIANT_JQ"; then
+    if ! confirm "$path" "$want"; then
         fail "branch protection accepted but not in effect on '$R_BRANCH'"
         return 0
     fi
     if ((!DRY_RUN)); then
         after=$(protection_rules "$API_BODY") || after="unreadable"
-        if [[ $after != "$before" ]]; then
+        if [[ $after != "$expected" ]]; then
             # A re-run would see a compliant branch, so this is the only chance to report it.
+            CHANGED=1
             fail "branch protection on '$R_BRANCH' changed more than intended; restore by hand"
-            echo "    before: $before"
+            echo "    before: $old"
             echo "    after:  $after"
             return 0
         fi
     fi
-    applied "branch protection applied to '$R_BRANCH' (existing rules preserved)"
+    applied "$desc"
+}
+
+# protection_path — API path of the default branch's protection.
+protection_path() { echo "repos/$R/branches/$R_BRANCH_ENC/protection"; }
+
+# need_protection PATH — fetch_protection, reporting any problem. Returns 1 when there is nothing to
+# work with.
+need_protection() {
+    local rc=0
+    fetch_protection "$1" || rc=$?
+    case $rc in
+        0) return 0 ;;
+        "$RC_NOTICE") notice "$PROTECTION_ERR" ;;
+        *) fail "$PROTECTION_ERR" ;;
+    esac
+    return 1
+}
+
+harden_branch_protection() {
+    ((R_HAS_BRANCH)) || return 0
+    local path
+    path=$(protection_path)
+    need_protection "$path" || return 0
+    local pr="" want=$PROTECTION_COMPLIANT_JQ desc="branch protection applied to '$R_BRANCH' (existing rules preserved)"
+    if ((DO_REQUIRE_PR)); then
+        pr=true want+=' and .required_pull_request_reviews != null'
+        desc+="; changes need a pull request"
+    fi
+    if jq -e "$want" <<<"$PROTECTION" >/dev/null; then
+        ok "branch protection on '$R_BRANCH' already compliant"
+        return 0
+    fi
+    write_protection "$path" true false false "$pr" "$desc"
 }
 
 # ---------------------------------------------------------------------------
@@ -643,12 +912,31 @@ enable_sa() {
     R_JSON=$API_BODY
     status=$(sa_status "$key")
     if [[ $status == enabled ]]; then
-        ok "$key enabled"
+        applied "$key enabled"
     elif ((required)); then
         fail "$key request accepted but status is still '$status'"
     else
         info "$key not available for this repository (optional; GitHub left it '$status')"
     fi
+}
+
+# disable_sa KEY — turn one security_and_analysis feature off and check the answer.
+disable_sa() {
+    local key=$1 body status
+    body=$(jq -nc --arg k "$key" '{security_and_analysis: {($k): {status: "disabled"}}}')
+    if ! api PATCH "repos/$R" "$body"; then
+        fail "turn off $key: $(api_err)"
+        return 0
+    fi
+    if ((!DRY_RUN)); then
+        R_JSON=$API_BODY
+        status=$(sa_status "$key")
+        if [[ $status != disabled ]]; then
+            fail "$key request accepted but status is still '$status'"
+            return 0
+        fi
+    fi
+    applied "$key turned off"
 }
 
 harden_secret_scanning() {
@@ -679,19 +967,140 @@ harden_pvr() {
 }
 
 # ---------------------------------------------------------------------------
+# Files in the repository
+# ---------------------------------------------------------------------------
+
+# load_tree — read the list of all files on the default branch into TREE (a JSON array of
+# {path, mode}). Paths with control characters, quotes or backslashes are left out: nothing here
+# needs them and they cannot be written into YAML safely. Returns 1 with TREE_ERR set when the list
+# is missing or incomplete, because "not in the list" would then prove nothing.
+TREE="" TREE_ERR=""
+load_tree() {
+    [[ -z $TREE ]] || return 0
+    TREE_ERR=""
+    if ! api GET "repos/$R/git/trees/$R_BRANCH_ENC?recursive=1"; then
+        TREE_ERR="read file list: $(api_err)"
+        return 1
+    fi
+    if ! TREE=$(jq -ce 'select((.tree | type == "array") and .truncated != true)
+            | [ .tree[] | select(.type == "blob") | { path, mode }
+                | select(.path | test("[[:cntrl:]\"\\\\]") | not) ]' <<<"$API_BODY" 2>/dev/null); then
+        TREE="" TREE_ERR="file list incomplete or unclear"
+        return 1
+    fi
+}
+
+# tree_has REGEX — true when a file path matches.
+tree_has() { jq -e --arg re "$1" 'any(.[].path; test($re))' <<<"$TREE" >/dev/null; }
+
+# workflow_files — paths of the workflow files in TREE.
+workflow_files() { jq -r '.[].path | select(test("^\\.github/workflows/[^/]+\\.ya?ml$"))' <<<"$TREE"; }
+
+# contents_path PATH — API path of a file, each segment percent-encoded.
+contents_path() { jq -rn --arg r "$R" --arg p "$1" '"repos/\($r)/contents/" + ($p | split("/") | map(@uri) | join("/"))'; }
+
+# read_file PATH — text of a file on the default branch in FILE_TEXT, its blob id in FILE_SHA.
+# A file committed earlier in this run is not read again: in a dry run it does not exist, and right
+# after a commit GitHub may still answer with the old state.
+FILE_TEXT="" FILE_SHA=""
+declare -A WRITTEN=()
+read_file() {
+    FILE_TEXT=${WRITTEN[$1]-} FILE_SHA=""
+    [[ -z $FILE_TEXT ]] || return 0
+    api GET "$(contents_path "$1")?ref=$R_BRANCH_ENC" || return 1
+    if ! FILE_TEXT=$(jq -er '.content | strings | gsub("\n"; "") | @base64d' <<<"$API_BODY" 2>/dev/null) ||
+        ! FILE_SHA=$(jq -er '.sha | strings' <<<"$API_BODY"); then
+        API_MSG="unexpected file data from API"
+        return 1
+    fi
+}
+
+# commit_file PATH TEXT MESSAGE [SHA] — create a file on the default branch, or replace the version
+# with blob id SHA. A branch that only accepts pull requests gets one instead.
+commit_file() {
+    local path=$1 text=$2 message=$3 sha=${4-} body url put_status put_msg
+    url=$(contents_path "$path")
+    ((!DRY_RUN)) || while IFS= read -r body; do echo "    | $body"; done <<<"$text"
+    body=$(jq -nc --arg c "$text" --arg m "$message" --arg b "$R_BRANCH" --arg s "$sha" \
+        '{message: $m, content: ($c + "\n" | @base64), branch: $b} + (if $s == "" then {} else {sha: $s} end)')
+    if api PUT "$url" "$body"; then
+        applied "committed $path to '$R_BRANCH'"
+        WRITTEN[$path]=$text
+        [[ -z $TREE ]] || TREE=$(jq -c --arg p "$path" '. + [{path: $p, mode: "100644"}] | unique_by(.path)' <<<"$TREE")
+        return 0
+    fi
+    put_status=$API_STATUS put_msg=$API_MSG
+    # A lost response leaves the file in place: a retry is then rejected (no or old sha), or every
+    # attempt looks failed. Look before reporting, so it is neither missed nor redone.
+    if api GET "$url?ref=$R_BRANCH_ENC" &&
+        { [[ -z $sha ]] || ! jq -e --arg s "$sha" '.sha == $s' <<<"$API_BODY" >/dev/null; }; then
+        CHANGED=1
+        ok "$path already present"
+    elif [[ $put_status =~ ^(403|409|422)$ && ${put_msg,,} =~ pull\ request|approving\ review|status\ check|rule\ violation|protected\ branch ]]; then
+        propose_file "$url" "$path" "$message" "$body"
+    else
+        fail "commit $path: HTTP $put_status: $put_msg"
+    fi
+}
+
+# propose_file URL PATH MESSAGE BODY — commit BODY to a branch of its own and open a pull request.
+propose_file() {
+    local url=$1 path=$2 message=$3 body=$4 branch="harden-github/${2##*/}" pulls link
+    pulls="repos/$R/pulls?state=open&head=$(urlenc "${R%%/*}:$branch")"
+    if ! api GET "$pulls"; then
+        fail "check for an open pull request for $path: $(api_err)"
+        return 0
+    fi
+    link=$(jq -r '.[0].html_url? // empty' <<<"$API_BODY")
+    if [[ -n $link ]]; then
+        ok "$path is waiting in an open pull request: $link"
+        return 0
+    fi
+    body=$(jq -c --arg b "$branch" '.branch = $b' <<<"$body")
+    # 422: the branch exists, left from an earlier try or a retried request.
+    if ! api POST "repos/$R/git/refs" "$(jq -nc --arg r "refs/heads/$branch" --arg s "$R_HEAD" '{ref: $r, sha: $s}')" &&
+        [[ $API_STATUS != 422 ]]; then
+        fail "create branch $branch for $path: $(api_err)"
+    elif ! api PUT "$url" "$body" && ! api GET "$url?ref=$(urlenc "$branch")"; then
+        fail "commit $path to branch $branch: $(api_err)"
+    elif ! api POST "repos/$R/pulls" "$(jq -nc --arg t "$message" --arg h "$branch" --arg b "$R_BRANCH" \
+        '{title: $t, head: $h, base: $b, body: "Opened by harden-github, because the branch only accepts pull requests."}')" &&
+        ! { api GET "$pulls" && jq -e 'length > 0' <<<"$API_BODY" >/dev/null; }; then
+        fail "open pull request for $path (branch $branch): $(api_err)"
+    else
+        link=$(jq -r '(if type == "array" then .[0] else . end).html_url // "?"' <<<"$API_BODY")
+        applied "$path needs a pull request on '$R_BRANCH'; opened $link"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Opt-in: Dependabot
 # ---------------------------------------------------------------------------
 harden_dependabot() {
     # Alerts first: security updates cannot be enabled while alerts are off.
+    harden_dependabot_alerts || return 0
+    harden_dependabot_updates
+    harden_dependabot_config
+    info "Dependabot malware alerts: $(malware_note)"
+}
+
+# malware_note — GitHub's API can neither read nor set this switch (as of December 2026), so the best
+# that can be done is to lead there.
+malware_note() { echo "no API for this, turn them on at $R_URL/settings/security_analysis"; }
+
+# harden_dependabot_alerts — returns 1 when alerts are not on afterwards.
+harden_dependabot_alerts() {
     if api GET "repos/$R/vulnerability-alerts"; then
         ok "Dependabot alerts already enabled"
     elif [[ $API_STATUS == 404 ]]; then
-        put_setting "Dependabot alerts enabled" "repos/$R/vulnerability-alerts" "" || return 0
+        put_setting "Dependabot alerts enabled" "repos/$R/vulnerability-alerts" "" || return 1
     else
         fail "read Dependabot alerts: $(api_err)"
-        return 0
+        return 1
     fi
+}
 
+harden_dependabot_updates() {
     # GitHub answers 404 here while security updates are off, e.g. right after enabling alerts.
     if ! api GET "repos/$R/automated-security-fixes" && [[ $API_STATUS != 404 ]]; then
         fail "read Dependabot security updates: $(api_err)"
@@ -707,18 +1116,75 @@ harden_dependabot() {
         put_setting "Dependabot security updates enabled" \
             "repos/$R/automated-security-fixes" "" '.enabled == true' || true
     fi
-
-    harden_dependabot_config
 }
 
-# harden_dependabot_config — commit .github/dependabot.yml for the github-actions ecosystem when
-# the repository has workflows and no Dependabot config. Never overwrites: any lookup error other
-# than 404 aborts, and a "file exists" rejection on create is re-checked rather than retried.
+# Turns TREE into a dependabot.yml: one entry for every ecosystem that has files in the repository.
+# Directories with a lock file win over those that only have a manifest (workspace members).
+# shellcheck disable=SC2016  # jq program
+readonly DEPENDABOT_JQ='
+def dir: if contains("/") then "/" + (split("/")[:-1] | join("/")) else "/" end;
+[ .[].path | select(test("(^|/)(node_modules|vendor|third_party|\\.?venv|site-packages)/") | not) ] as $files
+| def dirs($re): [ $files[] | select(split("/")[-1] | test($re; "i")) | dir ] | unique;
+  def first_of($a; $b): if ($a | length) > 0 then $a else $b end;
+  def root($re): if any($files[]; test($re)) then ["/"] else [] end;
+[ ["npm", "npm", (first_of(dirs("^(package-lock\\.json|npm-shrinkwrap\\.json|yarn\\.lock|pnpm-lock\\.yaml)$"); dirs("^package\\.json$"))
+                  - dirs("^bun\\.lockb?$"))],
+  ["bun", "bun", dirs("^bun\\.lockb?$")],
+  ["pip", "pip", (dirs("^(requirements.*\\.(txt|in)|pipfile|setup\\.py|pyproject\\.toml)$") - dirs("^uv\\.lock$"))],
+  ["uv", "uv", dirs("^uv\\.lock$")],
+  ["cargo", "cargo", first_of(dirs("^cargo\\.lock$"); dirs("^cargo\\.toml$"))],
+  ["gomod", "go", dirs("^go\\.mod$")],
+  ["bundler", "bundler", dirs("^gemfile$")],
+  ["composer", "composer", dirs("^composer\\.json$")],
+  ["maven", "maven", dirs("^pom\\.xml$")],
+  ["gradle", "gradle", dirs("^build\\.gradle(\\.kts)?$")],
+  ["nuget", "nuget", dirs("(\\.(cs|fs|vb)proj|^packages\\.config)$")],
+  ["terraform", "terraform", dirs("\\.tf$")],
+  ["opentofu", "opentofu", dirs("\\.tofu$")],
+  ["helm", "helm", dirs("^chart\\.ya?ml$")],
+  ["pub", "pub", dirs("^pubspec\\.yaml$")],
+  ["swift", "swift", dirs("^package\\.swift$")],
+  ["mix", "mix", dirs("^mix\\.exs$")],
+  ["elm", "elm", dirs("^elm\\.json$")],
+  ["deno", "deno", dirs("^deno\\.jsonc?$")],
+  ["sbt", "sbt", dirs("^build\\.sbt$")],
+  ["conda", "conda", dirs("^environment\\.ya?ml$")],
+  ["bazel", "bazel", dirs("^(module\\.bazel|workspace(\\.bazel)?)$")],
+  ["vcpkg", "vcpkg", dirs("^vcpkg\\.json$")],
+  ["nix", "nix", dirs("^flake\\.lock$")],
+  ["dotnet-sdk", "dotnet-sdk", dirs("^global\\.json$")],
+  ["rust-toolchain", "rust-toolchain", dirs("^rust-toolchain(\\.toml)?$")],
+  ["docker", "docker", dirs("dockerfile|containerfile")],
+  ["docker-compose", "compose", dirs("^(docker-)?compose(\\.[a-z0-9_-]+)?\\.ya?ml$")],
+  ["devcontainers", "devcontainers", root("^\\.devcontainer(/([^/]+/)?devcontainer)?\\.json$")],
+  ["gitsubmodule", "submodules", root("^\\.gitmodules$")],
+  ["pre-commit", "pre-commit", root("^\\.pre-commit-config\\.yaml$")],
+  ["github-actions", "actions", root("^\\.github/workflows/[^/]+\\.ya?ml$")]
+] | map(select(.[2] | length > 0))
+| if length == 0 then empty else
+  "# Dependabot: weekly checks of every ecosystem in this repository. Minor and patch updates come in\n"
+  + "# one pull request per ecosystem, major ones in their own. New versions wait a week, because\n"
+  + "# hijacked releases are usually found within days; security updates do not wait.\n"
+  + "version: 2\nupdates:\n"
+  + (map("  - package-ecosystem: \"\(.[0])\"\n"
+      + (if (.[2] | length) == 1 then "    directory: \"\(.[2][0])\"\n"
+         else "    directories:\n" + (.[2] | map("      - \"\(.)\"\n") | join("")) end)
+      + "    schedule:\n      interval: \"weekly\"\n      day: \"monday\"\n"
+      + "    cooldown:\n      default-days: 7\n"
+      + "    open-pull-requests-limit: 10\n"
+      + "    commit-message:\n      prefix: \"deps(\(.[1]))\"\n"
+      + "    groups:\n      \(.[1])-minor-patch:\n        update-types:\n          - \"minor\"\n          - \"patch\"")
+     | join("\n"))
+  end'
+
+# harden_dependabot_config — commit .github/dependabot.yml when the repository has none and holds
+# something Dependabot can update. Never overwrites: any lookup error other than 404 aborts, and a
+# "file exists" rejection on create is re-checked rather than retried.
 harden_dependabot_config() {
     ((R_HAS_BRANCH)) || return 0
-    local ref="?ref=$R_BRANCH_ENC" f body put_status put_msg
+    local f text
     for f in .github/dependabot.yml .github/dependabot.yaml; do
-        if api GET "repos/$R/contents/$f$ref"; then
+        if api GET "repos/$R/contents/$f?ref=$R_BRANCH_ENC"; then
             ok "$f already present"
             return 0
         elif [[ $API_STATUS != 404 ]]; then
@@ -726,62 +1192,523 @@ harden_dependabot_config() {
             return 0
         fi
     done
-    if ! api GET "repos/$R/contents/.github/workflows$ref"; then
-        if [[ $API_STATUS == 404 ]]; then
-            info "no .github/workflows on '$R_BRANCH'; dependabot.yml not needed"
-        else
-            fail "check .github/workflows: $(api_err)"
+    if ! load_tree; then
+        fail "$TREE_ERR; not creating dependabot.yml"
+        return 0
+    fi
+    text=$(jq -r "$DEPENDABOT_JQ" <<<"$TREE")
+    if [[ -z $text ]]; then
+        info "nothing on '$R_BRANCH' that Dependabot can update; dependabot.yml not needed"
+        return 0
+    fi
+    info "dependabot.yml covers: $(sed -n 's/^  - package-ecosystem: "\(.*\)"$/\1/p' <<<"$text" | paste -sd ' ' -)"
+    commit_file .github/dependabot.yml "$text" "ci: add Dependabot config"
+}
+
+# ---------------------------------------------------------------------------
+# Opt-in: CI and Trivy workflows
+# ---------------------------------------------------------------------------
+
+# workflow_triggers — read a workflow on stdin, print the events that start it, comma-separated.
+# A push limited to tags prints as "tag push".
+workflow_triggers() {
+    awk '
+        function add(name) { if (name != "") { n++; events[n] = name } }
+        !inside && /^["\047]?on["\047]?[ \t]*:/ {
+            rest = $0; sub(/^[^:]*:[ \t]*/, "", rest); sub(/[ \t]*#.*$/, "", rest)
+            if (rest != "") {
+                gsub(/[][{}"\047 ]/, "", rest); k = split(rest, part, ",")
+                for (i = 1; i <= k; i++) { sub(/:.*/, "", part[i]); add(part[i]) }
+                exit
+            }
+            inside = 1; next
+        }
+        inside && /^[ \t]*(#|$)/ { next }
+        inside && /^[^ \t-]/ { exit }
+        inside {
+            match($0, /^[ \t]*/); depth = RLENGTH
+            if (indent == "") indent = depth
+            name = $0; gsub(/^[ \t]*(-[ \t]*)?["\047]?/, "", name); sub(/["\047]?[ \t]*(:.*|#.*)?$/, "", name)
+            if (depth == indent) add(name)
+            else if (events[n] == "push" && name == "tags") tags = 1
+            else if (events[n] == "push" && name ~ /^branches/) branches = 1
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                if (events[i] == "push" && tags && !branches) events[i] = "tag push"
+                printf "%s%s", (i > 1 ? ", " : ""), events[i]
+            }
+        }'
+}
+
+# scan_workflows — read all workflows except CodeQL's and find out what runs when. Returns 1 with
+# WF_ERR set when one cannot be read. Sets
+#   WF_COUNT, WF_NAMES           number of files; "name: events; name: events"
+#   WF_PUSH, WF_RELEASE          on/off: one of them runs on pushes / on releases (or tag pushes)
+#   WF_OWN                       1 when ci.yml was made by this script
+#   TRIVY_EVENT, TRIVY_WEEKLY    the workflow that runs Trivy on pushes or releases / on a schedule
+#   TRIVY_OWN                    marker of our trivy.yml, such as "push weekly"
+# Our trivy.yml is not counted in the WF_ variables: they are about the repository's CI.
+WF_COUNT=0 WF_NAMES="" WF_PUSH=off WF_RELEASE=off WF_OWN=0 WF_ERR=""
+TRIVY_EVENT="" TRIVY_WEEKLY="" TRIVY_OWN=""
+scan_workflows() {
+    local f events own
+    WF_COUNT=0 WF_NAMES="" WF_PUSH=off WF_RELEASE=off WF_OWN=0 WF_ERR=""
+    TRIVY_EVENT="" TRIVY_WEEKLY="" TRIVY_OWN=""
+    if ! load_tree; then
+        WF_ERR=$TREE_ERR
+        return 1
+    fi
+    while IFS= read -r f; do
+        [[ -n $f && ${f,,} != *codeql* ]] || continue
+        if ! read_file "$f"; then
+            WF_ERR="read $f: $(api_err)"
+            return 1
         fi
+        own=$(sed -n "s/^$CI_MARKER //p" <<<"$FILE_TEXT" | head -n 1)
+        events=", $(workflow_triggers <<<"$FILE_TEXT"),"
+        if grep -qiE '^[[:space:]]*([^#[:space:]].*)?trivy' <<<"$FILE_TEXT"; then
+            [[ ! $events =~ ,\ (push|tag\ push|release|pull_request), ]] || TRIVY_EVENT=${f##*/}
+            [[ $events != *", schedule,"* ]] || TRIVY_WEEKLY=${f##*/}
+        fi
+        if [[ $f == "$TRIVY_FILE" && -n $own ]]; then
+            TRIVY_OWN=$own
+            continue
+        fi
+        [[ $f != "$CI_FILE" || -z $own ]] || WF_OWN=1
+        [[ $events != *", push,"* ]] || WF_PUSH=on
+        [[ $events != *", release,"* && $events != *", tag push,"* ]] || WF_RELEASE=on
+        events=${events#, } events=${events%,}
+        WF_COUNT=$((WF_COUNT + 1))
+        WF_NAMES+="${WF_NAMES:+; }${f##*/}: ${events:-?}"
+    done < <(workflow_files)
+}
+
+# container_file — name of the Containerfile or Dockerfile in the top directory, if there is one.
+container_file() { jq -r '[ .[].path | select(. == "Containerfile" or . == "Dockerfile") ] | sort | .[0] // empty' <<<"$TREE"; }
+
+# ci_checks — steps that check the languages found in TREE; empty when there are none.
+ci_checks() {
+    if jq -e 'any(.[]; (.path | test("\\.(ba)?sh$")) or (.mode == "100755" and (.path | split("/")[-1] | contains(".") | not)))' \
+        <<<"$TREE" >/dev/null; then
+        cat <<'EOF'
+      - name: Shell scripts
+        run: |
+          files=()
+          while IFS= read -r f; do
+            [[ -f $f && ! -L $f ]] || continue
+            first=$(head -c 64 -- "$f" | tr -d '\0' | head -n 1)
+            if [[ $f == *.sh || $f == *.bash || $first =~ ^\#!.*[/\ ](ba|da|k)?sh($|\ ) ]]; then files+=("$f"); fi
+          done < <(git ls-files)
+          if ((${#files[@]})); then shellcheck --severity=warning -- "${files[@]}"; fi
+EOF
+    fi
+    if tree_has '\.py$'; then
+        cat <<'EOF'
+      - name: Python syntax
+        run: git ls-files -z '*.py' | xargs -0 -r python3 -m py_compile
+EOF
+    fi
+    if tree_has '^package-lock\.json$'; then
+        cat <<'EOF'
+      - name: Node.js
+        run: |
+          npm ci
+          npm run lint --if-present
+          npm test --if-present
+EOF
+    fi
+    if tree_has '^Cargo\.toml$'; then
+        printf '      - name: Rust\n        run: cargo test%s\n' "$(tree_has '^Cargo\.lock$' && echo ' --locked')"
+    fi
+    if tree_has '^go\.mod$'; then
+        cat <<'EOF'
+      - name: Go
+        run: |
+          go vet ./...
+          go test ./...
+EOF
+    fi
+}
+
+# ci_yaml TRIGGER — print a workflow for this repository that runs on "push" (and pull requests) or
+# only on "release"; nothing when there is nothing to check or build. Repositories with a container
+# file get an image build and scan; the release variant also publishes the image to ghcr.io.
+ci_yaml() {
+    local trigger=$1 file checks needs=""
+    file=$(container_file)
+    checks=$(ci_checks)
+    [[ -n $file || -n $checks ]] || return 0
+
+    if [[ $trigger == release ]]; then
+        cat <<EOF
+name: Release
+
+$CI_MARKER release
+# Runs only when a release is published, never on a push.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-\${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+EOF
+    else
+        cat <<EOF
+name: CI
+
+$CI_MARKER push
+# Runs on every pull request and every push to the default branch.
+on:
+  pull_request:
+  push:
+    branches: [$(jq -rn --arg b "$R_BRANCH" '$b | @json')]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+EOF
+    fi
+
+    if [[ -n $checks ]]; then
+        needs=$'    needs: checks\n'
+        cat <<EOF
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: $USES_CHECKOUT
+        with:
+          persist-credentials: false
+$checks
+EOF
+    fi
+
+    if [[ -n $file ]]; then
+        echo "  image:"
+        printf '%s' "$needs"
+        cat <<EOF
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+EOF
+        [[ $trigger != release ]] || cat <<'EOF'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+EOF
+        cat <<EOF
+    steps:
+      - uses: $USES_CHECKOUT
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          podman build --pull=newer --format docker --file $file \\
+            --label "org.opencontainers.image.source=\$GITHUB_SERVER_URL/\$GITHUB_REPOSITORY" \\
+            --tag localhost/image:ci .
+          podman save --output "\$RUNNER_TEMP/image.tar" localhost/image:ci
+      - name: Stop on high or critical vulnerabilities that have a fix
+        uses: $USES_TRIVY
+        with:
+          input: \${{ runner.temp }}/image.tar
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+EOF
+        [[ $trigger != release ]] || cat <<EOF
+      - name: Publish to ghcr.io
+        id: publish
+        env:
+          GH_TOKEN: \${{ github.token }}
+          TAG: \${{ github.event.release.tag_name }}
+          PRERELEASE: \${{ github.event.release.prerelease }}
+        run: |
+          image=ghcr.io/\${GITHUB_REPOSITORY,,}
+          version=\${TAG#v}
+          tags=("\${version//+/-}")
+          if [[ \$PRERELEASE != true ]]; then tags+=(latest); fi
+          podman login ghcr.io --username "\$GITHUB_ACTOR" --password-stdin <<<"\$GH_TOKEN"
+          for tag in "\${tags[@]}"; do
+            podman push --digestfile "\$RUNNER_TEMP/digest" localhost/image:ci "docker://\$image:\$tag"
+          done
+          { echo "image=\$image"; echo "digest=\$(<"\$RUNNER_TEMP/digest")"; } >>"\$GITHUB_OUTPUT"
+      - name: Record how the image was built
+        if: \${{ !github.event.repository.private }}
+        uses: $USES_ATTEST
+        with:
+          subject-name: \${{ steps.publish.outputs.image }}
+          subject-digest: \${{ steps.publish.outputs.digest }}
+EOF
+    fi
+
+    # Needs the dependency graph, which free private repositories do not have.
+    if [[ $trigger == push && $R_PRIVATE == false ]]; then
+        cat <<EOF
+  dependencies:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: $USES_CHECKOUT
+        with:
+          persist-credentials: false
+      - name: Stop on new dependencies with known vulnerabilities
+        uses: $USES_DEPENDENCY_REVIEW
+EOF
+    fi
+}
+
+# workflow_scope FILE — returns 1 after reporting when the login may not write workflows. GitHub itself
+# answers a bare 404 then. Fine-grained tokens do not list their permissions, so they just try.
+workflow_scope() {
+    [[ -n $TOKEN_SCOPES && ", $TOKEN_SCOPES," != *", workflow,"* ]] || return 0
+    fail "$1 needs the 'workflow' token scope (run: gh auth refresh --scopes workflow)"
+    return 1
+}
+
+# write_ci TRIGGER [SHA] — commit the generated workflow; SHA replaces an earlier generated one.
+write_ci() {
+    local text
+    workflow_scope "$CI_FILE" || return 0
+    text=$(ci_yaml "$1")
+    if [[ -z $text ]]; then
+        info "nothing on '$R_BRANCH' that the CI workflow could check or build; not created"
         return 0
     fi
-    body=$(jq -nc --arg c "$DEPENDABOT_YML_B64" --arg b "$R_BRANCH" \
-        '{message: "ci: add Dependabot config for GitHub Actions", content: $c, branch: $b}')
-    if api PUT "repos/$R/contents/.github/dependabot.yml" "$body"; then
-        applied "committed .github/dependabot.yml to '$R_BRANCH'"
+    if [[ $1 == release ]]; then
+        info "CI workflow runs only when a release is published"
+    else
+        info "CI workflow runs on every pull request and push to '$R_BRANCH'"
+    fi
+    commit_file "$CI_FILE" "$text" "ci: add workflow that runs on $1" "${2-}"
+}
+
+# harden_ci MODE — add a CI workflow (auto, push or release) to a repository without workflows.
+# CodeQL workflows and our trivy.yml do not count; any other one means that CI is set up and stays.
+harden_ci() {
+    ((R_HAS_BRANCH)) || return 0
+    local mode=$1 present
+    if ! load_tree; then
+        fail "$TREE_ERR; not adding a CI workflow"
         return 0
     fi
-    put_status=$API_STATUS put_msg=$API_MSG
-    # A lost response leaves the file in place: a retry is then rejected (no sha supplied), or
-    # every attempt looks failed. Look before reporting, so it is neither missed nor redone.
-    if api GET "repos/$R/contents/.github/dependabot.yml$ref"; then
-        ok ".github/dependabot.yml already present"
+    present=$(workflow_files | grep -iv codeql | grep -vxF "$TRIVY_FILE" | sed 's|.*/||' | paste -sd ' ' -) || true
+    if [[ -n $present ]]; then
+        ok "workflows already present ($present); left unchanged"
         return 0
     fi
-    fail "commit .github/dependabot.yml: HTTP $put_status: $put_msg"
+    if [[ $mode == auto ]]; then
+        mode=push
+        [[ -z $(container_file) ]] || mode=release
+    fi
+    write_ci "$mode"
+}
+
+# trivy_triggers EVENT WEEKLY — the marker line and "on:" block of trivy.yml. EVENT: push, release or
+# "" (none); WEEKLY: 1 or 0.
+trivy_triggers() {
+    local branch marker=$1
+    ((!$2)) || marker+="${marker:+ }weekly"
+    echo "$CI_MARKER $marker"
+    echo "on:"
+    case $1 in
+        push)
+            branch=$(jq -rn --arg b "$R_BRANCH" '$b | @json')
+            printf '  pull_request:\n  push:\n    branches: [%s]\n' "$branch"
+            ;;
+        release) printf '  release:\n    types: [published]\n' ;;
+    esac
+    ((!$2)) || printf '  schedule:\n    - cron: "23 6 * * 1"   # Mondays, for vulnerabilities published since the last scan\n'
+    echo "  workflow_dispatch:"
+}
+
+# trivy_yaml EVENT WEEKLY — print the scan workflow: files of the repository, and its image if it has
+# a container file. The jobs are the same for every trigger, so changing the trigger later
+# (write_trivy) leaves the rest of the file alone.
+trivy_yaml() {
+    local file
+    file=$(container_file)
+    printf 'name: Trivy\n\n%s\n' "$(trivy_triggers "$1" "$2")"
+    cat <<EOF
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trivy-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: $USES_CHECKOUT
+        with:
+          persist-credentials: false
+      - name: Dependencies with fixable high or critical vulnerabilities, committed secrets
+        uses: $USES_TRIVY
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+EOF
+    [[ -n $file ]] || return 0
+    cat <<EOF
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: $USES_CHECKOUT
+        with:
+          persist-credentials: false
+      # The weekly scan is about what is in use: the published image, if there is one.
+      - name: Get the image
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          published=ghcr.io/\${GITHUB_REPOSITORY,,}:latest
+          if [[ \$GITHUB_EVENT_NAME == schedule ]] &&
+            podman login ghcr.io --username "\$GITHUB_ACTOR" --password-stdin <<<"\$GH_TOKEN" &&
+            podman pull "\$published"; then
+            podman tag "\$published" localhost/image:scan
+          else
+            podman build --pull=newer --format docker --file $file --tag localhost/image:scan .
+          fi
+          podman save --output "\$RUNNER_TEMP/image.tar" localhost/image:scan
+      - name: Fixable high or critical vulnerabilities in the image
+        uses: $USES_TRIVY
+        with:
+          input: \${{ runner.temp }}/image.tar
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+EOF
+}
+
+# write_trivy EVENT WEEKLY — bring trivy.yml to these triggers: create it, or swap the triggers of our
+# own one and leave everything below them (edits, updated action versions) as it is.
+write_trivy() {
+    local text when="" sha=""
+    case $1 in push) when="pull requests, pushes" ;; release) when="releases" ;; esac
+    workflow_scope "$TRIVY_FILE" || return 0
+    if [[ -n $TRIVY_OWN ]]; then
+        read_file "$TRIVY_FILE" || { fail "read $TRIVY_FILE: $(api_err)"; return 0; }
+        sha=$FILE_SHA
+        text=$(new=$(trivy_triggers "$1" "$2") marker=$CI_MARKER awk '
+            index($0, ENVIRON["marker"]) == 1 && !done { print ENVIRON["new"]; skip = done = 1; next }
+            skip && $0 == "" { skip = 0 }
+            !skip' <<<"$FILE_TEXT")
+    elif tree_has "^${TRIVY_FILE//./\\.}\$"; then
+        fail "$TRIVY_FILE was not made by harden-github; not changed"
+        return 0
+    else
+        text=$(trivy_yaml "$1" "$2")
+    fi
+    ((!$2)) || when+="${when:+, }weekly"
+    info "Trivy scan runs on: $when"
+    commit_file "$TRIVY_FILE" "$text" "ci: Trivy scan ($when)" "$sha"
+}
+
+# trivy_event — the moment that fits the repository, after scan_workflows: with releases when its CI
+# runs then, on pushes when it runs on those; without CI, what --ci auto would choose.
+trivy_event() {
+    if [[ $CI_MODE == push || $CI_MODE == release ]]; then
+        echo "$CI_MODE"
+    elif [[ $WF_RELEASE == on ]] || { ((WF_COUNT == 0)) && [[ -n $(container_file) ]]; }; then
+        echo release
+    else
+        echo push
+    fi
+}
+
+# harden_trivy — add the missing ones of the two scans (DO_TRIVY, DO_TRIVY_WEEKLY).
+harden_trivy() {
+    ((R_HAS_BRANCH)) || return 0
+    local event="" weekly=0 need=0
+    if ! scan_workflows; then
+        fail "$WF_ERR; not adding a Trivy scan"
+        return 0
+    fi
+    if [[ $TRIVY_OWN =~ ^(push|release) ]]; then event=${BASH_REMATCH[1]}; fi
+    [[ $TRIVY_OWN != *weekly* ]] || weekly=1
+    if ((DO_TRIVY)); then
+        if [[ -n $TRIVY_EVENT ]]; then
+            ok "Trivy already scans in $TRIVY_EVENT; left unchanged"
+        else
+            event=$(trivy_event) need=1
+        fi
+    fi
+    if ((DO_TRIVY_WEEKLY)); then
+        if [[ -n $TRIVY_WEEKLY ]]; then
+            ok "Trivy already scans on a schedule in $TRIVY_WEEKLY; left unchanged"
+        else
+            weekly=1 need=1
+        fi
+    fi
+    ((!need)) || write_trivy "$event" "$weekly"
 }
 
 # ---------------------------------------------------------------------------
 # Opt-in: CodeQL default setup
 # ---------------------------------------------------------------------------
-# harden_codeql — enable CodeQL default setup only when CodeQL is not already running. An existing
-# default setup (any query suite/languages) or an advanced-setup workflow is left exactly as is.
-harden_codeql() {
+# detect_codeql — find out what CodeQL does in $R. Sets CODEQL to
+#   default   default setup is on                  advanced  a workflow of the user's own runs it
+#   off       proven that neither is there         na        not offered for this repository
+#   err       unclear: must not be changed
+# and CODEQL_NOTE to the details. Enabling default setup would switch an advanced setup off, so any
+# doubt is "err", never "off".
+CODEQL="" CODEQL_NOTE=""
+detect_codeql() {
+    local state wf
+    CODEQL=err CODEQL_NOTE=""
     if ! api GET "repos/$R/code-scanning/default-setup"; then
         if plan_limited; then
-            notice "CodeQL not available for this repository: $API_MSG"
+            CODEQL=na CODEQL_NOTE=$API_MSG
         else
-            fail "read CodeQL default setup: $(api_err)"
+            CODEQL_NOTE="read CodeQL default setup: $(api_err)"
         fi
         return 0
     fi
-    local state wf
     state=$(jq -r '.state? // "" | tostring' <<<"$API_BODY")
     if [[ $state == configured ]]; then
-        ok "CodeQL default setup already enabled (suite: $(jq -r '.query_suite // "?"' <<<"$API_BODY")); left unchanged"
+        CODEQL=default
+        CODEQL_NOTE="suite: $(jq -r '.query_suite // "?"' <<<"$API_BODY")"
         return 0
     elif [[ $state != not-configured ]]; then
-        fail "unexpected CodeQL default setup state '$state'; not changing it"
+        CODEQL_NOTE="unexpected CodeQL default setup state '$state'; not changing it"
         return 0
     fi
     # Default setup is off; an advanced setup (codeql workflow) still counts as "already on".
-    # Enabling default setup would switch that workflow off, so any doubt stops this step.
     if api GET "repos/$R/code-scanning/analyses?tool_name=CodeQL&per_page=1"; then
         if jq -e 'type != "array" or length > 0' <<<"$API_BODY" >/dev/null; then
-            ok "CodeQL already running via advanced setup (workflow); left unchanged"
+            CODEQL=advanced CODEQL_NOTE="CodeQL already running via advanced setup (workflow)"
             return 0
         fi
     elif [[ $API_STATUS != 404 && ! ($API_STATUS == 403 && ${API_MSG,,} == *"code scanning is not enabled"*) ]]; then
-        fail "check for existing CodeQL analyses: $(api_err); not enabling default setup"
+        CODEQL_NOTE="check for existing CodeQL analyses: $(api_err); not enabling default setup"
         return 0
     fi
     # A workflow that has not uploaded results yet (new, or failing so far) has no analyses.
@@ -789,19 +1716,33 @@ harden_codeql() {
         # An incomplete list (more than one page) or one of an unknown shape proves nothing.
         if ! jq -e '(.workflows | type == "array") and .total_count == (.workflows | length)' \
             <<<"$API_BODY" >/dev/null 2>&1; then
-            fail "workflow list incomplete or unclear; not enabling CodeQL default setup (do it by hand)"
+            CODEQL_NOTE="workflow list incomplete or unclear; not enabling CodeQL default setup (do it by hand)"
             return 0
         fi
         wf=$(jq -r '[ .workflows[]? | select((.path | startswith(".github/workflows/"))
                       and ((.path + " " + .name) | test("codeql"; "i"))) | .path ][0] // empty' <<<"$API_BODY")
         if [[ -n $wf ]]; then
-            ok "CodeQL workflow $wf present (advanced setup); left unchanged"
+            CODEQL=advanced CODEQL_NOTE="CodeQL workflow $wf present (advanced setup)"
             return 0
         fi
     elif [[ $API_STATUS != 404 ]]; then
-        fail "check for a CodeQL workflow: $(api_err); not enabling default setup"
+        CODEQL_NOTE="check for a CodeQL workflow: $(api_err); not enabling default setup"
         return 0
     fi
+    CODEQL=off
+}
+
+# harden_codeql — enable CodeQL default setup only when CodeQL is not already running. An existing
+# default setup (any query suite/languages) or an advanced-setup workflow is left exactly as is.
+harden_codeql() {
+    detect_codeql
+    case $CODEQL in
+        off) ;;
+        default) ok "CodeQL default setup already enabled ($CODEQL_NOTE); left unchanged"; return 0 ;;
+        advanced) ok "$CODEQL_NOTE; left unchanged"; return 0 ;;
+        na) notice "CodeQL not available for this repository: $CODEQL_NOTE"; return 0 ;;
+        *) fail "$CODEQL_NOTE"; return 0 ;;
+    esac
     if api PATCH "repos/$R/code-scanning/default-setup" '{"state":"configured","query_suite":"extended"}'; then
         applied "CodeQL default setup configured (first analysis runs asynchronously)"
     elif [[ $API_STATUS =~ ^(409|422)$ && ${API_MSG,,} =~ advanced|language|not\ supported|no\ .*(code|source) ]]; then
@@ -817,15 +1758,17 @@ harden_codeql() {
 # Opt-in: GitHub Actions
 # ---------------------------------------------------------------------------
 harden_actions() {
-    local wf='{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
-    local wf_ok='.default_workflow_permissions == "read" and .can_approve_pull_request_reviews == false'
-    if ! api GET "repos/$R/actions/permissions/workflow"; then
-        fail "read Actions workflow permissions: $(api_err)"
-    elif jq -e "$wf_ok" <<<"$API_BODY" >/dev/null; then
-        ok "Actions GITHUB_TOKEN already read-only by default"
-    elif api PUT "repos/$R/actions/permissions/workflow" "$wf"; then
-        if confirm "repos/$R/actions/permissions/workflow" "$wf_ok"; then
-            applied "Actions GITHUB_TOKEN set to read-only by default; Actions cannot approve PRs"
+    harden_actions_token
+    harden_actions_forks
+}
+
+# write_token_policy PERMISSIONS CAN_APPROVE DESC — set both GITHUB_TOKEN defaults and confirm them.
+write_token_policy() {
+    local path="repos/$R/actions/permissions/workflow" body
+    printf -v body '{"default_workflow_permissions":"%s","can_approve_pull_request_reviews":%s}' "$1" "$2"
+    if api PUT "$path" "$body"; then
+        if confirm "$path" ".default_workflow_permissions == \"$1\" and .can_approve_pull_request_reviews == $2"; then
+            applied "$3"
         else
             fail "Actions workflow permissions accepted but not in effect"
         fi
@@ -834,7 +1777,21 @@ harden_actions() {
     else
         fail "set Actions workflow permissions: $(api_err)"
     fi
+}
 
+harden_actions_token() {
+    if ! api GET "repos/$R/actions/permissions/workflow"; then
+        fail "read Actions workflow permissions: $(api_err)"
+    elif jq -e '.default_workflow_permissions == "read" and .can_approve_pull_request_reviews == false' \
+        <<<"$API_BODY" >/dev/null; then
+        ok "Actions GITHUB_TOKEN already read-only by default"
+    else
+        write_token_policy read false \
+            "Actions GITHUB_TOKEN set to read-only by default; Actions cannot approve PRs"
+    fi
+}
+
+harden_actions_forks() {
     if [[ $R_PRIVATE == true ]]; then
         info "fork PR approval policy is managed separately for private repositories, skipped"
         return 0
@@ -877,6 +1834,587 @@ harden_immutable_releases() {
 }
 
 # ---------------------------------------------------------------------------
+# Opt-in: SHA-pinned actions
+# ---------------------------------------------------------------------------
+
+# unpinned_actions — print the actions in workflow and action files that are not pinned to a full
+# commit SHA, one per line. Returns 1 with API_MSG set when a file cannot be read.
+unpinned_actions() {
+    local f refs=""
+    while IFS= read -r f; do
+        [[ -n $f ]] || continue
+        read_file "$f" || return 1
+        refs+=$(sed -nE "s/^[[:space:]]*(-[[:space:]]+)?[\"']?uses[\"']?:[[:space:]]*[\"']?([^\"'[:space:]#]+).*/\2/p" <<<"$FILE_TEXT")$'\n'
+    done < <(jq -r '.[].path | select(test("^\\.github/workflows/[^/]+\\.ya?ml$|(^|/)action\\.ya?ml$"))' <<<"$TREE")
+    grep -vE '^$|^\./|^docker://|@[0-9a-f]{40}$' <<<"$refs" | sort -u || true
+}
+
+# write_pinning true|false DESC — set the policy, keeping the other two settings of the endpoint.
+write_pinning() {
+    local path="repos/$R/actions/permissions" body
+    body=$(jq -c "{enabled, allowed_actions, sha_pinning_required: $1} | with_entries(select(.value != null))" <<<"$API_BODY")
+    put_setting "$2" "$path" "$body" ".sha_pinning_required == $1" || true
+}
+
+# harden_pin_actions — make GitHub refuse actions that are not pinned to a commit. Not switched on
+# while a workflow uses an unpinned one, because that workflow would stop working.
+harden_pin_actions() {
+    ((R_HAS_BRANCH)) || return 0
+    local policy unpinned
+    if ! api GET "repos/$R/actions/permissions"; then
+        fail "read Actions permissions: $(api_err)"
+        return 0
+    fi
+    policy=$API_BODY
+    if ! jq -e '(.enabled | type == "boolean") and (.sha_pinning_required | type == "boolean")' <<<"$policy" >/dev/null; then
+        info "SHA pinning of actions not offered for this repository"
+        return 0
+    elif jq -e '.sha_pinning_required' <<<"$policy" >/dev/null; then
+        ok "actions must already be pinned to a commit SHA"
+        return 0
+    fi
+    if ! load_tree; then
+        fail "$TREE_ERR; not requiring SHA pinning"
+        return 0
+    fi
+    if ! unpinned=$(unpinned_actions); then
+        fail "read workflows; not requiring SHA pinning"
+        return 0
+    fi
+    if [[ -n $unpinned ]]; then
+        notice "SHA pinning not required yet, pin these actions first: ${unpinned//$'\n'/, }"
+        return 0
+    fi
+    API_BODY=$policy
+    write_pinning true "actions must be pinned to a commit SHA"
+}
+
+# ---------------------------------------------------------------------------
+# Opt-in: version tags
+# ---------------------------------------------------------------------------
+
+# find_tag_ruleset — look for active rulesets on tags. Sets TAGS to "own" (made by this script, id in
+# TAGS_ID), "other", "" (none), "na" (plan) or "err"; TAGS_NOTE has details.
+TAGS="" TAGS_ID="" TAGS_NOTE=""
+find_tag_ruleset() {
+    TAGS=err TAGS_ID="" TAGS_NOTE=""
+    if ! api GET "repos/$R/rulesets?per_page=100"; then
+        if plan_limited; then TAGS=na TAGS_NOTE=$API_MSG; else TAGS_NOTE="read rulesets: $(api_err)"; fi
+        return 0
+    fi
+    if ! jq -e 'type == "array" and length < 100' <<<"$API_BODY" >/dev/null; then
+        TAGS_NOTE="ruleset list incomplete or unclear"
+        return 0
+    fi
+    TAGS_ID=$(jq -r --arg n "$TAG_RULESET" '[ .[] | select(.name == $n) | .id ][0] // empty' <<<"$API_BODY")
+    if [[ -n $TAGS_ID ]]; then
+        TAGS=own
+        if ! jq -e --argjson id "$TAGS_ID" 'any(.[]; .id == $id and .enforcement == "active")' <<<"$API_BODY" >/dev/null; then
+            TAGS=err TAGS_NOTE="ruleset '$TAG_RULESET' exists but is not active; turn it on or delete it on GitHub"
+        fi
+        return 0
+    fi
+    TAGS_NOTE=$(jq -r '[ .[] | select(.target == "tag" and .enforcement == "active") | .name ][0] // empty' <<<"$API_BODY")
+    TAGS=${TAGS_NOTE:+other}
+}
+
+# harden_tags — ruleset: v* tags cannot be moved or deleted. A tag ruleset of the user's own stays.
+harden_tags() {
+    find_tag_ruleset
+    case $TAGS in
+        own) ok "version tags (v*) already protected"; return 0 ;;
+        other) ok "tag ruleset '$TAGS_NOTE' already present; left unchanged"; return 0 ;;
+        na) notice "tag protection not available for this repository: $TAGS_NOTE"; return 0 ;;
+        err) fail "$TAGS_NOTE"; return 0 ;;
+    esac
+    local body
+    body=$(jq -nc --arg n "$TAG_RULESET" '{name: $n, target: "tag", enforcement: "active",
+        conditions: {ref_name: {include: ["refs/tags/v*"], exclude: []}},
+        rules: [{type: "deletion"}, {type: "non_fast_forward"}, {type: "update"}]}')
+    if ! api POST "repos/$R/rulesets" "$body"; then
+        if plan_limited; then notice "tag protection not available for this repository: $API_MSG"; return 0; fi
+        # A retry after a lost response is refused, because the name is taken: look again below.
+        [[ $API_STATUS == 422 || $API_STATUS == 000 ]] || { fail "protect version tags: $(api_err)"; return 0; }
+    fi
+    if ((!DRY_RUN)); then
+        body=$(api_err)
+        find_tag_ruleset
+        [[ $TAGS == own ]] || { fail "protect version tags: not in effect ($body)"; return 0; }
+    fi
+    applied "version tags (v*) can no longer be moved or deleted"
+}
+
+# ---------------------------------------------------------------------------
+# Current settings: one status_* function per API call, so that load_settings can run them in parallel
+# ---------------------------------------------------------------------------
+
+# Every setting, in display order. Keys are used by the status_* functions and set_one.
+readonly SETTINGS=(
+    bp_force bp_delete bp_admins require_pr tags immutable
+    secret_scanning secret_scanning_push_protection secret_scanning_validity_checks
+    secret_scanning_non_provider_patterns pvr
+    alerts updates malware dependabot_yml codeql
+    ci_push ci_release trivy trivy_weekly token approve forks pin
+)
+declare -rA SETTING_LABEL=(
+    [bp_force]="Block force pushes to the default branch"
+    [bp_delete]="Block deletion of the default branch"
+    [bp_admins]="Branch protection also applies to admins"
+    [require_pr]="Default branch only changes by pull request"
+    [tags]="Version tags (v*) cannot be moved or deleted"
+    [immutable]="Immutable releases"
+    [secret_scanning]="Secret scanning"
+    [secret_scanning_push_protection]="Secret push protection"
+    [secret_scanning_validity_checks]="Secret validity checks"
+    [secret_scanning_non_provider_patterns]="Non-provider secret patterns"
+    [pvr]="Private vulnerability reporting"
+    [alerts]="Dependabot alerts"
+    [updates]="Dependabot security updates"
+    [malware]="Dependabot malware alerts"
+    [dependabot_yml]="Dependabot version updates (dependabot.yml)"
+    [codeql]="CodeQL default setup"
+    [ci_push]="CI runs on every push and pull request"
+    [ci_release]="CI runs when a release is published"
+    [trivy]="Trivy scan together with the CI"
+    [trivy_weekly]="Trivy scan every week"
+    [token]="GITHUB_TOKEN is read-only by default"
+    [approve]="Actions cannot approve pull requests"
+    [forks]="Workflows from outside forks need approval"
+    [pin]="Actions must be pinned to a commit SHA"
+)
+
+# emit KEY STATE [NOTE] — one result line. STATE: on, off, fixed (on, cannot be turned off here),
+# na (not available), err (could not be read; never shown as off).
+emit() {
+    local note=${3-}
+    printf '%s\t%s\t%s\n' "$1" "$2" "${note//[[:cntrl:]]/ }"
+}
+
+status_protection() {
+    local key rc=0 path
+    path=$(protection_path)
+    if ((!R_HAS_BRANCH)); then
+        rc=2 PROTECTION_ERR="no commits yet"
+    else
+        fetch_protection "$path" || rc=$?
+    fi
+    for key in bp_force bp_delete bp_admins require_pr; do
+        case $rc in
+            0) ;;
+            1) emit "$key" err "$PROTECTION_ERR"; continue ;;
+            2) emit "$key" na "$PROTECTION_ERR"; continue ;;
+            *) emit "$key" na "$API_MSG"; continue ;;
+        esac
+        case $key in
+            bp_force) path='.allow_force_pushes.enabled == false' ;;
+            bp_delete) path='.allow_deletions.enabled == false' ;;
+            bp_admins) path='.enforce_admins.enabled == true' ;;
+            require_pr) path='.required_pull_request_reviews != null' ;;
+        esac
+        if jq -e "$path" <<<"$PROTECTION" >/dev/null; then emit "$key" on; else emit "$key" off; fi
+    done
+}
+
+status_secrets() {
+    local key
+    for key in secret_scanning secret_scanning_push_protection secret_scanning_validity_checks \
+        secret_scanning_non_provider_patterns; do
+        case $(sa_status "$key") in
+            enabled) emit "$key" on ;;
+            disabled) emit "$key" off ;;
+            *) emit "$key" na "not offered for this repository" ;;
+        esac
+    done
+}
+
+# status_flag KEY PATH OFF_IS_404 — settings that answer {"enabled": true|false}.
+status_flag() {
+    if api GET "$2"; then
+        case $(jq -r '[ (.enabled | tostring), (.paused == true | tostring), (.enforced_by_owner == true | tostring) ] | join(" ")' <<<"$API_BODY" 2>/dev/null) in
+            "true false false") emit "$1" on ;;
+            "true true "*) emit "$1" on "paused by GitHub: nobody reacted to its pull requests" ;;
+            "true false true") emit "$1" fixed "enforced by the organization" ;;
+            "false "*) emit "$1" off ;;
+            *) emit "$1" err "unexpected data from API" ;;
+        esac
+    elif [[ $API_STATUS == 404 && $3 == 1 ]]; then
+        emit "$1" off
+    else
+        emit "$1" err "$(api_err)"
+    fi
+}
+
+status_pvr() {
+    if [[ $R_PRIVATE == true ]]; then
+        emit pvr na "public repositories only"
+    else
+        status_flag pvr "repos/$R/private-vulnerability-reporting" 0
+    fi
+}
+status_updates() { status_flag updates "repos/$R/automated-security-fixes" 1; }
+status_immutable() { status_flag immutable "repos/$R/immutable-releases" 1; }
+
+status_alerts() {
+    if api GET "repos/$R/vulnerability-alerts"; then
+        emit alerts on
+    elif [[ $API_STATUS == 404 ]]; then
+        emit alerts off
+    else
+        emit alerts err "$(api_err)"
+    fi
+}
+
+status_malware() { emit malware na "$(malware_note)"; }
+
+status_dependabot_yml() {
+    local f
+    ((R_HAS_BRANCH)) || { emit dependabot_yml na "no commits yet"; return 0; }
+    for f in .github/dependabot.yml .github/dependabot.yaml; do
+        if api GET "repos/$R/contents/$f?ref=$R_BRANCH_ENC"; then
+            emit dependabot_yml fixed "edit or delete $f to change it"
+            return 0
+        elif [[ $API_STATUS != 404 ]]; then
+            emit dependabot_yml err "$(api_err)"
+            return 0
+        fi
+    done
+    emit dependabot_yml off
+}
+
+status_codeql() {
+    detect_codeql
+    case $CODEQL in
+        default) emit codeql on "$CODEQL_NOTE" ;;
+        advanced) emit codeql fixed "$CODEQL_NOTE" ;;
+        *) emit codeql "$CODEQL" "$CODEQL_NOTE" ;;
+    esac
+}
+
+# status_ci — when the workflows run and whether they include Trivy. Files made by this script can be
+# changed; the user's own are only shown.
+status_ci() {
+    local key
+    if ((!R_HAS_BRANCH)) || ! scan_workflows; then
+        for key in ci_push ci_release trivy trivy_weekly; do
+            if ((R_HAS_BRANCH)); then emit "$key" err "$WF_ERR"; else emit "$key" na "no commits yet"; fi
+        done
+        return 0
+    fi
+    if ((WF_COUNT == 0 || (WF_COUNT == 1 && WF_OWN))); then
+        emit ci_push "$WF_PUSH" "$WF_NAMES"
+        emit ci_release "$WF_RELEASE" "$WF_NAMES"
+    else
+        if [[ $WF_PUSH == on ]]; then emit ci_push fixed "$WF_NAMES"; else emit ci_push na "own workflows, $WF_NAMES"; fi
+        if [[ $WF_RELEASE == on ]]; then emit ci_release fixed "$WF_NAMES"; else emit ci_release na "own workflows, $WF_NAMES"; fi
+    fi
+    status_trivy trivy "$TRIVY_EVENT"
+    status_trivy trivy_weekly "$TRIVY_WEEKLY"
+}
+
+# status_trivy KEY WORKFLOW — off without a workflow, on when it is our trivy.yml, else fixed.
+status_trivy() {
+    if [[ -z $2 ]]; then
+        emit "$1" off
+    elif [[ -n $TRIVY_OWN && $2 == "${TRIVY_FILE##*/}" ]]; then
+        emit "$1" on "$2, runs on ${TRIVY_OWN/ weekly/ and weekly}"
+    else
+        emit "$1" fixed "in $2"
+    fi
+}
+
+status_token() {
+    if ! api GET "repos/$R/actions/permissions/workflow"; then
+        emit token err "$(api_err)"; emit approve err "$(api_err)"
+        return 0
+    fi
+    case $(jq -r '.default_workflow_permissions? // ""' <<<"$API_BODY") in
+        read) emit token on ;;
+        write) emit token off ;;
+        *) emit token err "unexpected data from API" ;;
+    esac
+    case $(jq -r '.can_approve_pull_request_reviews? | tostring' <<<"$API_BODY") in
+        false) emit approve on ;;
+        true) emit approve off ;;
+        *) emit approve err "unexpected data from API" ;;
+    esac
+}
+
+status_forks() {
+    local policy
+    if [[ $R_PRIVATE == true ]]; then
+        emit forks na "managed separately for private repositories"
+        return 0
+    fi
+    if ! api GET "repos/$R/actions/permissions/fork-pr-contributor-approval"; then
+        emit forks err "$(api_err)"
+        return 0
+    fi
+    policy=$(jq -r '.approval_policy? // ""' <<<"$API_BODY")
+    case $policy in
+        all_external_contributors) emit forks on ;;
+        first_time_contributors*) emit forks off "only ${policy//_/ }" ;;
+        *) emit forks err "unexpected data from API" ;;
+    esac
+}
+
+status_pin() {
+    if ! api GET "repos/$R/actions/permissions"; then
+        emit pin err "$(api_err)"
+        return 0
+    fi
+    case $(jq -r '.sha_pinning_required? | tostring' <<<"$API_BODY") in
+        true) emit pin on ;;
+        false) emit pin off ;;
+        *) emit pin na "not offered for this repository" ;;
+    esac
+}
+
+status_tags() {
+    find_tag_ruleset
+    case $TAGS in
+        own) emit tags on ;;
+        other) emit tags fixed "your ruleset '$TAGS_NOTE'" ;;
+        "") emit tags off ;;
+        *) emit tags "$TAGS" "$TAGS_NOTE" ;;
+    esac
+}
+
+# load_settings — read every setting of $R (load_repo must have run) into S_STATE and S_NOTE. The
+# calls run in parallel, each with an error file of its own. What gives no answer is "err".
+declare -A S_STATE=() S_NOTE=()
+load_settings() {
+    local f key state note
+    local -a pids=()
+    for key in "${SETTINGS[@]}"; do S_STATE[$key]=err S_NOTE[$key]="no answer"; done
+    for f in protection secrets pvr alerts updates malware dependabot_yml codeql ci token forks pin tags immutable; do
+        (
+            ERR_FILE="$TMP_DIR/err.$f"
+            "status_$f" >"$TMP_DIR/status.$f" 2>/dev/null
+        ) </dev/null &
+        pids+=("$!")
+    done
+    for f in "${pids[@]}"; do wait "$f" || true; done
+    while IFS=$'\t' read -r key state note; do
+        [[ -n ${SETTING_LABEL[$key]-} ]] || continue
+        S_STATE[$key]=$state S_NOTE[$key]=$note
+    done < <(cat "$TMP_DIR"/status.*)
+}
+
+# state_box STATE — checkbox for a state.
+state_box() {
+    case $1 in
+        on | fixed) REPLY="[x]" ;;
+        off) REPLY="[ ]" ;;
+        na) REPLY="[-]" ;;
+        *) REPLY="[?]" ;;
+    esac
+}
+
+# show_repo — print the current settings of $R; the --status counterpart of harden_repo.
+show_repo() {
+    REPO_RC=0
+    local rc=0 key
+    load_repo || rc=$?
+    ((rc == 0)) || exit "$rc"
+    load_settings
+    for key in "${SETTINGS[@]}"; do
+        state_box "${S_STATE[$key]}"
+        printf '  %s %-46s %s\n' "$REPLY" "${SETTING_LABEL[$key]}" "${S_NOTE[$key]}" | sed 's/ *$//'
+        [[ ${S_STATE[$key]} != err ]] || REPO_RC=1
+    done
+    echo "  ↳ $R_URL"
+    exit "$REPO_RC"
+}
+
+# ---------------------------------------------------------------------------
+# Single settings on and off (TUI browse screen only)
+# ---------------------------------------------------------------------------
+
+# set_protection — apply the wanted branch protection settings (bp_*, require_pr in WANT) together.
+set_protection() {
+    local path admins force deletions pr="" key
+    for key in bp_force bp_delete bp_admins require_pr ""; do
+        [[ -z $key || -z ${WANT[$key]-} ]] || break
+    done
+    [[ -n $key ]] || return 0
+    path=$(protection_path)
+    need_protection "$path" || return 0
+    # Unprotected means: force pushes and deletion allowed, admins not covered.
+    admins=$(jq -r '.enforce_admins.enabled == true' <<<"$PROTECTION")
+    force=$(jq -r '.allow_force_pushes.enabled != false' <<<"$PROTECTION")
+    deletions=$(jq -r '.allow_deletions.enabled != false' <<<"$PROTECTION")
+    case ${WANT[bp_admins]-} in on) admins=true ;; off) admins=false ;; esac
+    case ${WANT[bp_force]-} in on) force=false ;; off) force=true ;; esac
+    case ${WANT[bp_delete]-} in on) deletions=false ;; off) deletions=true ;; esac
+    case ${WANT[require_pr]-} in on) pr=true ;; off) pr=false ;; esac
+    write_protection "$path" "$admins" "$force" "$deletions" "$pr" "branch protection on '$R_BRANCH' updated (other rules preserved)"
+}
+
+# set_token_policy — apply the wanted GITHUB_TOKEN settings (token, approve in WANT) together.
+set_token_policy() {
+    [[ -n ${WANT[token]-}${WANT[approve]-} ]] || return 0
+    local perm approve
+    if ! api GET "repos/$R/actions/permissions/workflow"; then
+        fail "read Actions workflow permissions: $(api_err)"
+        return 0
+    fi
+    perm=$(jq -r '.default_workflow_permissions' <<<"$API_BODY")
+    approve=$(jq -r '.can_approve_pull_request_reviews' <<<"$API_BODY")
+    case ${WANT[token]-} in on) perm="read" ;; off) perm="write" ;; esac
+    case ${WANT[approve]-} in on) approve=false ;; off) approve=true ;; esac
+    if [[ ! $perm =~ ^(read|write)$ || ! $approve =~ ^(true|false)$ ]]; then
+        fail "unexpected Actions workflow permissions from API; nothing changed"
+        return 0
+    fi
+    write_token_policy "$perm" "$approve" "Actions: GITHUB_TOKEN default is $perm, approving pull requests is $(
+        [[ $approve == true ]] && echo allowed || echo "not allowed")"
+}
+
+# set_ci — switch, add or remove the generated CI workflow (ci_push, ci_release in WANT).
+set_ci() {
+    local want=${WANT[ci_push]-}/${WANT[ci_release]-} trigger="" sha=""
+    case $want in
+        /) return 0 ;;
+        on/*) trigger=push ;;
+        */on) trigger=release ;;
+    esac
+    if ! load_tree; then
+        fail "$TREE_ERR; CI workflow not changed"
+        return 0
+    fi
+    if tree_has "^${CI_FILE//./\\.}\$"; then
+        if ! read_file "$CI_FILE"; then
+            fail "read $CI_FILE: $(api_err)"
+            return 0
+        elif [[ $FILE_TEXT != *$'\n'"$CI_MARKER"* ]]; then
+            fail "$CI_FILE was not made by harden-github; not changed"
+            return 0
+        fi
+        sha=$FILE_SHA
+    fi
+    if [[ -n $trigger ]]; then
+        write_ci "$trigger" "$sha"
+        return 0
+    fi
+    [[ -z $sha ]] || remove_file "$CI_FILE" "$sha"
+}
+
+# remove_file PATH SHA — delete a workflow made by this script.
+remove_file() {
+    if api DELETE "repos/$R/contents/$1" "$(jq -nc --arg m "ci: remove ${1##*/}" --arg s "$2" --arg b "$R_BRANCH" \
+        '{message: $m, sha: $s, branch: $b}')"; then
+        applied "removed $1 from '$R_BRANCH'"
+        TREE=$(jq -c --arg p "$1" 'map(select(.path != $p))' <<<"$TREE")
+    else
+        fail "remove $1: $(api_err)"
+    fi
+}
+
+# set_trivy — turn the two scans of our trivy.yml on or off (trivy, trivy_weekly in WANT). When only
+# the CI was switched between pushes and releases, a scan that runs together with it follows.
+set_trivy() {
+    local event="" weekly=0 old
+    [[ -n ${WANT[trivy]-}${WANT[trivy_weekly]-}${WANT[ci_push]-}${WANT[ci_release]-} ]] || return 0
+    if ! scan_workflows; then
+        fail "$WF_ERR; Trivy scan not changed"
+        return 0
+    fi
+    if [[ $TRIVY_OWN =~ ^(push|release) ]]; then event=${BASH_REMATCH[1]}; fi
+    [[ $TRIVY_OWN != *weekly* ]] || weekly=1
+    old=$event/$weekly
+    [[ -z $event || $WF_COUNT == 0 ]] || event=$(trivy_event)
+    case ${WANT[trivy]-} in on) event=$(trivy_event) ;; off) event="" ;; esac
+    case ${WANT[trivy_weekly]-} in on) weekly=1 ;; off) weekly=0 ;; esac
+    [[ $event/$weekly != "$old" ]] || return 0
+    if [[ -n $event || $weekly == 1 ]]; then
+        write_trivy "$event" "$weekly"
+    elif read_file "$TRIVY_FILE"; then
+        remove_file "$TRIVY_FILE" "$FILE_SHA"
+    else
+        fail "read $TRIVY_FILE: $(api_err)"
+    fi
+}
+
+# set_one KEY on|off — change one setting. The ones handled together (above) are ignored here.
+set_one() {
+    local path
+    case $1:$2 in
+        dependabot_yml:on) harden_dependabot_config ;;
+        alerts:on) harden_dependabot_alerts || true ;;
+        alerts:off) drop_setting "Dependabot alerts turned off" "repos/$R/vulnerability-alerts" ;;
+        updates:on) harden_dependabot_updates ;;
+        updates:off) drop_setting "Dependabot security updates turned off" "repos/$R/automated-security-fixes" ;;
+        secret_scanning*:on) enable_sa "$1" 1 ;;
+        secret_scanning*:off) disable_sa "$1" ;;
+        pvr:on) harden_pvr ;;
+        pvr:off) drop_setting "private vulnerability reporting turned off" "repos/$R/private-vulnerability-reporting" ;;
+        codeql:on) harden_codeql ;;
+        codeql:off)
+            if api PATCH "repos/$R/code-scanning/default-setup" '{"state":"not-configured"}'; then
+                applied "CodeQL default setup turned off"
+            else
+                fail "turn off CodeQL default setup: $(api_err)"
+            fi
+            ;;
+        forks:on) harden_actions_forks ;;
+        forks:off)
+            put_setting "fork PR workflows need approval for first-time contributors only (GitHub's default)" \
+                "repos/$R/actions/permissions/fork-pr-contributor-approval" \
+                '{"approval_policy":"first_time_contributors"}' '.approval_policy == "first_time_contributors"' || true
+            ;;
+        pin:on) harden_pin_actions ;;
+        pin:off)
+            path="repos/$R/actions/permissions"
+            if api GET "$path"; then
+                write_pinning false "actions no longer need to be pinned to a commit SHA"
+            else
+                fail "read Actions permissions: $(api_err)"
+            fi
+            ;;
+        tags:on) harden_tags ;;
+        tags:off)
+            find_tag_ruleset
+            if [[ $TAGS != own ]]; then
+                fail "ruleset '$TAG_RULESET' not found; nothing changed"
+            elif api DELETE "repos/$R/rulesets/$TAGS_ID" || [[ $API_STATUS == 404 ]]; then
+                applied "version tags (v*) no longer protected"
+            else
+                fail "remove tag ruleset: $(api_err)"
+            fi
+            ;;
+        immutable:on) harden_immutable_releases ;;
+        immutable:off) drop_setting "immutable releases turned off (releases made until now stay locked)" "repos/$R/immutable-releases" ;;
+    esac
+}
+
+# apply_settings KEY=on|off... — change single settings of $R. Same exit codes as harden_repo.
+# Files are committed while the branch accepts that: before pull requests become required, or after
+# they stop being. What other settings depend on goes on first and off last.
+declare -A WANT=()
+apply_settings() {
+    REPO_RC=0
+    local rc=0 pair i SKIP_FORKS=0
+    local -a order=(dependabot_yml alerts updates secret_scanning secret_scanning_push_protection
+        secret_scanning_validity_checks secret_scanning_non_provider_patterns pvr codeql forks pin tags immutable)
+    for pair in "$@"; do WANT[${pair%%=*}]=${pair#*=}; done
+    load_repo || rc=$?
+    ((rc == 0)) || exit "$rc"
+    [[ ${WANT[require_pr]-} != off ]] || set_protection
+    set_ci
+    set_trivy
+    for ((i = ${#order[@]} - 1; i >= 0; i--)); do
+        [[ ${WANT[${order[i]}]-} != off ]] || set_one "${order[i]}" off
+    done
+    for pair in "${order[@]}"; do
+        [[ ${WANT[$pair]-} != on ]] || set_one "$pair" on
+    done
+    set_token_policy
+    [[ ${WANT[require_pr]-} == off ]] || set_protection
+    ((!WOULD_CHANGE || REPO_RC == 1)) || exit "$RC_CHANGE"
+    exit "$REPO_RC"
+}
+
+# ---------------------------------------------------------------------------
 # Driver
 # ---------------------------------------------------------------------------
 
@@ -888,8 +2426,10 @@ harden_repo() {
     local rc=0
     load_repo || rc=$?
     ((rc == 0)) || exit "$rc"
-    # Dependabot config is committed before protection is (re)applied so a preserved
-    # "require pull request" rule is the only thing that can block it.
+    # Files are committed before protection is (re)applied, so only a "require pull request" rule
+    # that is already there can block them; CI first, so that dependabot.yml covers its actions.
+    [[ -z $CI_MODE ]] || harden_ci "$CI_MODE"
+    ((DO_TRIVY || DO_TRIVY_WEEKLY)) && harden_trivy
     ((DO_DEPENDABOT)) && harden_dependabot
     harden_branch_protection
     harden_secret_scanning
@@ -897,26 +2437,37 @@ harden_repo() {
     ((DO_CODEQL)) && harden_codeql
     ((DO_ACTIONS)) && harden_actions
     ((DO_IMMUTABLE)) && harden_immutable_releases
+    ((DO_PROTECT_TAGS)) && harden_tags
+    ((DO_PIN_ACTIONS)) && harden_pin_actions
     ((!WOULD_CHANGE || REPO_RC == 1)) || exit "$RC_CHANGE"
     exit "$REPO_RC"
 }
 
 LIST_TRUNCATED=0
 
-# list_repos — fill REPOS from gh repo list, failing loudly instead of hardening nothing.
-list_repos() {
-    local out attempt r
+# query_repos FIELDS JQ — set LISTING to the output of gh repo list for $OWNER (default: the user),
+# without archived repositories. Returns 1 after three failures, with gh's message in $ERR_FILE.
+LISTING=""
+query_repos() {
+    local attempt
     local -a cmd=(repo list)
     [[ -z $OWNER ]] || cmd+=("$OWNER")
-    cmd+=(--limit "$LIST_LIMIT" --no-archived --json nameWithOwner --jq '.[].nameWithOwner')
+    cmd+=(--limit "$LIST_LIMIT" --no-archived --json "$1" --jq "$2")
     for attempt in 1 2 3; do
-        if out=$(run_gh "$LIST_TIMEOUT" "${cmd[@]}" </dev/null 2>"$ERR_FILE"); then
-            break
+        if LISTING=$(run_gh "$LIST_TIMEOUT" "${cmd[@]}" </dev/null 2>"$ERR_FILE"); then
+            return 0
         fi
-        ((attempt < 3)) || die "listing repositories failed: $(tr '\n' ' ' <"$ERR_FILE")"
-        pause $((attempt * 5))
+        ((attempt == 3)) || pause $((attempt * 5))
     done
-    mapfile -t REPOS < <(grep -v '^[[:space:]]*$' <<<"$out" || true)
+    return 1
+}
+
+# list_repos — fill REPOS from gh repo list, failing loudly instead of hardening nothing.
+list_repos() {
+    local r
+    query_repos nameWithOwner '.[].nameWithOwner' ||
+        die "listing repositories failed: $(tr '\n' ' ' <"$ERR_FILE")"
+    mapfile -t REPOS < <(grep -v '^[[:space:]]*$' <<<"$LISTING" || true)
     for r in "${REPOS[@]}"; do
         [[ $r =~ $REPO_RE ]] || die "unexpected entry in repository list: $r"
     done
@@ -926,17 +2477,54 @@ list_repos() {
     fi
 }
 
+# process_repo NAME COMMAND... — run COMMAND for one repository in its own subshell and count the
+# outcome. Returns RC_ABORT when the whole run must stop.
+process_repo() {
+    local rc=0
+    R=$1 CURRENT_REPO=$1
+    shift
+    echo "--- $R ---"
+    # Own process group (set -m), so on_signal can stop the repository and everything it runs.
+    set -m
+    (
+        set +m
+        trap print_link EXIT
+        "$@"
+    ) &
+    CHILD=$!
+    set +m
+    wait "$CHILD" || rc=$?
+    CHILD=""
+    case $rc in
+        0) n_ok=$((n_ok + 1)) ;;
+        "$RC_NOTICE") n_notice=$((n_notice + 1)) ;;
+        "$RC_SKIP") n_skip=$((n_skip + 1)) ;;
+        "$RC_CHANGE") n_change=$((n_change + 1)) ;;
+        *)
+            [[ $rc == 1 || $rc == "$RC_ABORT" ]] || echo "  ✗ internal error (exit $rc)"
+            n_fail=$((n_fail + 1))
+            FAILED_REPOS+=("$R")
+            ((rc != RC_ABORT)) || return "$RC_ABORT"
+            ;;
+    esac
+}
+
 main() {
-    if ! api GET user; then
-        die "GitHub CLI not authenticated or API unreachable: $(api_err) (run: gh auth login)"
-    fi
-    echo "Authenticated as $(jq -r '.login // "?"' <<<"$API_BODY")"
+    check_login || die "$LOGIN_ERR"
+    echo "Authenticated as $LOGIN"
     local features="baseline"
     ((DO_DEPENDABOT)) && features+=" +dependabot"
     ((DO_CODEQL)) && features+=" +codeql"
     ((DO_ACTIONS)) && features+=" +actions"
     ((DO_IMMUTABLE)) && features+=" +immutable-releases"
+    [[ -z $CI_MODE ]] || features+=" +ci=$CI_MODE"
+    ((DO_TRIVY)) && features+=" +trivy"
+    ((DO_TRIVY_WEEKLY)) && features+=" +trivy-weekly"
+    ((DO_REQUIRE_PR)) && features+=" +require-pr"
+    ((DO_PROTECT_TAGS)) && features+=" +protect-tags"
+    ((DO_PIN_ACTIONS)) && features+=" +pin-actions"
     ((DRY_RUN)) && features+=" (dry run)"
+    if ((DO_STATUS)); then features="none, only listing current settings"; fi
     echo "Features: $features"
 
     if ((${#REPOS[@]} == 0)); then
@@ -950,37 +2538,913 @@ main() {
     mapfile -t REPOS < <(printf '%s\n' "${REPOS[@]}" | awk '!seen[tolower($0)]++')
     n_total=${#REPOS[@]}
 
-    local rc
-    for R in "${REPOS[@]}"; do
-        CURRENT_REPO=$R
-        echo "--- $R ---"
-        # Own process group (set -m), so on_signal can stop the repository and everything it runs.
-        set -m
-        (
-            set +m
-            harden_repo
-        ) &
-        CHILD=$!
-        set +m
-        rc=0
-        wait "$CHILD" || rc=$?
-        CHILD=""
-        case $rc in
-            0) n_ok=$((n_ok + 1)) ;;
-            "$RC_NOTICE") n_notice=$((n_notice + 1)) ;;
-            "$RC_SKIP") n_skip=$((n_skip + 1)) ;;
-            "$RC_CHANGE") n_change=$((n_change + 1)) ;;
-            *)
-                [[ $rc == 1 || $rc == "$RC_ABORT" ]] || echo "  ✗ internal error (exit $rc)"
-                n_fail=$((n_fail + 1))
-                FAILED_REPOS+=("$R")
-                ((rc != RC_ABORT)) || break
-                ;;
-        esac
+    local repo step=harden_repo
+    ((!DO_STATUS)) || step=show_repo
+    for repo in "${REPOS[@]}"; do
+        process_repo "$repo" "$step" || break
     done
     CURRENT_REPO=""
     ((n_fail == 0 && !LIST_TRUNCATED)) || return 1
 }
 
+run_cli() {
+    [[ -z $OUTPUT ]] || open_output "$OUTPUT"
+    main
+}
+
+# ---------------------------------------------------------------------------
+# TUI: terminal
+# ---------------------------------------------------------------------------
+# Plain bash and stty. Every screen is drawn as one string: a header with the login on the left and the
+# project address in the top right corner, the content, and a line of key help at the bottom.
+# Changes are made by the same functions as on the command line, in a subshell (tui_job).
+
+TUI_STTY="" ROWS=24 COLS=80 RESIZED=1 KEY="" FRAME="" Y=0
+C_GOOD="" C_BAD="" C_WARN="" C_INFO=""
+
+# tui_size — read the terminal size; called at start and after SIGWINCH.
+tui_size() {
+    local size
+    RESIZED=0
+    size=$(stty size 2>/dev/null) || size=""
+    [[ $size =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]] || size="24 80"
+    ROWS=${size% *} COLS=${size#* }
+    ((ROWS >= 12)) || ROWS=12
+    ((COLS >= 40)) || COLS=40
+}
+
+# tui_enter / tui_leave — take over the screen and give it back exactly as it was.
+tui_enter() {
+    TUI_STTY=$(stty -g)
+    TUI_ON=1
+    stty -echo -icanon
+    printf '\e[?1049h\e[?25l\e[?7l'
+    RESIZED=1
+}
+tui_leave() {
+    ((TUI_ON)) || return 0
+    TUI_ON=0
+    printf '\e[0m\e[?7h\e[?25h\e[?1049l'
+    stty "$TUI_STTY"
+}
+
+# tui_on_int — Ctrl-C stops a running job but stays in the TUI, so that its summary can be read.
+# shellcheck disable=SC2317,SC2329  # reached through a trap
+tui_on_int() {
+    if [[ -n $CHILD ]]; then
+        kill -TERM -- "-$CHILD" 2>/dev/null || true
+    else
+        exit 130
+    fi
+}
+
+# tui_key SECONDS — wait for a key and set KEY to its name or character. Returns 1 when none came.
+tui_key() {
+    local c="" seq="" rc=0
+    KEY=""
+    IFS= read -rsn1 -t "$1" c || rc=$?
+    ((rc <= 128)) || return 1            # timeout or signal
+    ((rc == 0)) || exit 1                # end of file: the terminal is gone
+    case $c in
+        "") KEY=enter ;;
+        " ") KEY=space ;;
+        $'\x7f' | $'\b') KEY=backspace ;;
+        $'\e')
+            while IFS= read -rsn1 -t 0.1 c; do
+                seq+=$c
+                [[ $seq == [[O] || $seq == [[O]*[^A-Za-z~] ]] || break
+            done
+            case $seq in
+                "") KEY=esc ;;
+                "[A" | OA) KEY=up ;;
+                "[B" | OB) KEY=down ;;
+                "[C" | OC) KEY=right ;;
+                "[D" | OD) KEY=left ;;
+                "[5~") KEY=pgup ;;
+                "[6~") KEY=pgdn ;;
+                "[H" | OH | "[1~") KEY=home ;;
+                "[F" | OF | "[4~") KEY=end ;;
+                *) KEY=none ;;
+            esac
+            ;;
+        [[:cntrl:]]) KEY=none ;;
+        *) KEY=$c ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# TUI: drawing
+# ---------------------------------------------------------------------------
+
+# fit TEXT WIDTH — set REPLY to TEXT, padded or cut to exactly WIDTH characters.
+fit() {
+    local gap=$(($2 - ${#1}))
+    if ((gap >= 0)); then
+        printf -v REPLY '%s%*s' "$1" "$gap" ''
+    else
+        REPLY="${1:0:$2 - 1}…"
+    fi
+}
+
+# put TEXT [SGR] — add a line to the frame, cut to the width of the screen.
+put() { put_raw "${2:+$'\e['$2m}${1:0:COLS}${2:+$'\e[0m'}"; }
+
+# put_raw LINE — the same for a line that already holds colours and fits.
+put_raw() {
+    Y=$((Y + 1))
+    ((Y > ROWS)) || FRAME+=$'\e['"$Y;1H"$'\e[K'"$1"
+}
+
+# frame_begin — start a frame with the header.
+frame_begin() {
+    local link=$PROJECT_URL left=" harden-github $VERSION" gap status=" Not logged in to GitHub"
+    FRAME="" Y=0
+    ((${#left} + ${#link} + 2 <= COLS)) || left=" harden-github"
+    ((${#left} + ${#link} + 1 <= COLS)) || left=""
+    ((${#link} <= COLS)) || link=${link#https://}
+    gap=$((COLS - ${#left} - ${#link}))
+    ((gap >= 0)) || gap=0
+    printf -v gap '%*s' "$gap" ''
+    put "$left$gap$link" 7
+    [[ -z $LOGIN ]] || status=" Logged in to ${GH_HOST:-github.com} as $LOGIN"
+    ((!DRY_RUN)) || status+="   DRY RUN: nothing will be changed"
+    put "$status" 2
+    put ""
+}
+
+# frame_end HELP — clear what is left, add the key help and show the frame.
+frame_end() {
+    while ((Y < ROWS - 1)); do put ""; done
+    Y=$((ROWS - 1))
+    put " $1" 2
+    printf '%s' "$FRAME"
+}
+
+# tui_message TEXT... — a screen that only informs (while something is being read).
+tui_message() {
+    ((!RESIZED)) || tui_size
+    frame_begin
+    local line
+    for line in "$@"; do put " $line"; done
+    frame_end ""
+}
+
+# ---------------------------------------------------------------------------
+# TUI: list widget (menus, dropdowns, checkboxes)
+# ---------------------------------------------------------------------------
+# Input:  L_ITEMS   labels; an empty one is a blank line that cannot be selected
+#         L_NOTES   text to the right of the label
+#         L_STATE   per item "" (plain) or a state for state_box; space switches on and off
+#         L_WAS     state before the user's changes; a different L_STATE is marked with *
+#         L_GROUP   items with the same non-empty group exclude each other
+#         L_TOP     lines above the list; L_HELP key help; L_CUR index of the selected item
+#         L_BOX     1 = draw as an open dropdown, with / to filter
+#         L_DETAIL  1 = repeat the note of the selected item in full below the list
+# Output: L_KEY     the key that ended it (enter, esc or one of the KEYS); L_CUR; L_STATE
+L_ITEMS=() L_NOTES=() L_STATE=() L_WAS=() L_GROUP=() L_TOP=()
+L_HELP="" L_CUR=0 L_BOX=0 L_DETAIL=0 L_KEY="" L_FILTER="" L_TYPING=0
+L_SHOWN=() L_POS=0 L_OFF=0
+
+# list_reset — empty the widget before a screen fills it.
+list_reset() {
+    L_ITEMS=() L_NOTES=() L_STATE=() L_WAS=() L_GROUP=() L_TOP=()
+    L_HELP="" L_CUR=0 L_BOX=0 L_DETAIL=0 L_FILTER="" L_TYPING=0
+}
+
+# list_show — list the items that match the filter in L_SHOWN and keep the selection on L_CUR.
+list_show() {
+    local i
+    L_SHOWN=() L_POS=0
+    for ((i = 0; i < ${#L_ITEMS[@]}; i++)); do
+        if [[ -z $L_FILTER || ${L_ITEMS[i],,} == *"${L_FILTER,,}"* ]]; then
+            ((i != L_CUR)) || L_POS=${#L_SHOWN[@]}
+            L_SHOWN+=("$i")
+        fi
+    done
+}
+
+# list_move DELTA — move the selection, stepping over blank lines.
+list_move() {
+    local n=${#L_SHOWN[@]} step=1
+    ((n > 0)) || return 0
+    (($1 >= 0)) || step=-1
+    L_POS=$((L_POS + $1))
+    ((L_POS >= 0)) || L_POS=0
+    ((L_POS < n)) || L_POS=$((n - 1))
+    while [[ -z ${L_ITEMS[L_SHOWN[L_POS]]} ]] && ((L_POS + step >= 0 && L_POS + step < n)); do
+        L_POS=$((L_POS + step))
+    done
+}
+
+# list_toggle INDEX [STATE] — switch an item; on, off and nothing else can change.
+list_toggle() {
+    local i=$1 j new=${2-}
+    [[ ${L_STATE[i]-} == on || ${L_STATE[i]-} == off ]] || return 0
+    if [[ -z $new ]]; then
+        new=on
+        [[ ${L_STATE[i]} == off ]] || new=off
+    fi
+    L_STATE[i]=$new
+    [[ $new == on && -n ${L_GROUP[i]-} ]] || return 0
+    for ((j = 0; j < ${#L_ITEMS[@]}; j++)); do
+        if ((j != i)) && [[ ${L_GROUP[j]-} == "${L_GROUP[i]}" && ${L_STATE[j]-} == on ]]; then L_STATE[j]=off; fi
+    done
+}
+
+# list_all — in a filterable list: switch everything shown on, or off when it is on already.
+list_all() {
+    local i new=off
+    for i in "${L_SHOWN[@]}"; do [[ ${L_STATE[i]} != off ]] || new=on; done
+    for i in "${L_SHOWN[@]}"; do list_toggle "$i" "$new"; done
+}
+
+# list_draw — one frame of the widget.
+list_draw() {
+    local n=${#L_SHOWN[@]} i idx rows room width=$((COLS - 2)) left=" " right="" text mark sgr label=0 title bar
+    frame_begin
+    room=$((ROWS - Y - 5 - 2 * L_BOX))
+    for ((i = 0; i < ${#L_TOP[@]}; i++)); do
+        if ((i == room - 1 && ${#L_TOP[@]} > room)); then put " …"; break; fi
+        put "${L_TOP[i]}"
+    done
+    rows=$((ROWS - Y - 1 - 2 * L_BOX - 3 * L_DETAIL))
+    if ((L_BOX)); then
+        width=$((COLS - 8)) left="    │" right="│"
+        title=""
+        [[ -z $L_FILTER ]] || title=" filter: $L_FILTER "
+        ((!L_TYPING)) || title=" filter: ${L_FILTER}_ "
+        title=${title:0:width - 1}
+        printf -v bar '%*s' "$((width - ${#title}))" ''
+        put_raw "    ┌$title${bar// /─}┐"
+        ((rows <= n)) || rows=$((n > 0 ? n : 1))
+    fi
+    if ((L_POS < L_OFF)); then L_OFF=$L_POS; fi
+    if ((L_POS >= L_OFF + rows)); then L_OFF=$((L_POS - rows + 1)); fi
+    if ((L_OFF > n - rows)); then L_OFF=$((n > rows ? n - rows : 0)); fi
+    for ((i = L_OFF; i < n && i < L_OFF + rows; i++)); do
+        idx=${L_SHOWN[i]}
+        ((${#L_ITEMS[idx]} <= label)) || label=${#L_ITEMS[idx]}
+    done
+    ((label <= width * 3 / 4)) || label=$((width * 3 / 4))
+    if ((n == 0)); then
+        fit "   nothing matches" "$width"
+        put_raw "$left$REPLY$right"
+    fi
+    for ((i = L_OFF; i < n && i < L_OFF + rows; i++)); do
+        idx=${L_SHOWN[i]} mark="" sgr=""
+        if [[ -n ${L_STATE[idx]-} ]]; then
+            state_box "${L_STATE[idx]}"
+            mark="$REPLY "
+            [[ ${L_STATE[idx]} == on || ${L_STATE[idx]} == off ]] || sgr=2
+        fi
+        fit "${L_ITEMS[idx]}" "$label"
+        text="$mark$REPLY  ${L_NOTES[idx]-}"
+        if [[ -n ${L_WAS[idx]-} && ${L_WAS[idx]} != "${L_STATE[idx]-}" ]]; then
+            text="* $mark$REPLY  will be turned ${L_STATE[idx]}" sgr=${C_WARN:-1}
+        elif ((${#L_WAS[@]})); then
+            text="  $text"
+        fi
+        if ((i == L_POS)); then text="> $text" sgr=7; else text="  $text"; fi
+        [[ -n ${L_ITEMS[idx]} ]] || text=""
+        fit "$text" "$width"
+        put_raw "$left${sgr:+$'\e['${sgr}m}$REPLY${sgr:+$'\e[0m'}$right"
+    done
+    if ((L_BOX)); then
+        printf -v bar '%*s' "$width" ''
+        put_raw "    └${bar// /─}┘"
+    fi
+    if ((L_DETAIL)); then
+        # An address goes on a line of its own, so that terminals recognise it as a link.
+        text=${L_NOTES[L_CUR]-}
+        while ((Y < ROWS - 4)); do put ""; done
+        put ""
+        put " ${text%%https://*}"
+        if [[ $text == *https://* ]]; then text="https://${text#*https://}"; else text=${text:COLS - 1}; fi
+        put " $text"
+    fi
+    text=$L_HELP
+    ((n <= rows)) || text+="   ($((L_POS + 1))/$n)"
+    ((!L_TYPING)) || text="type to filter   Enter keep   Esc clear"
+    frame_end "$text"
+}
+
+# tui_list [KEYS] — run the widget until enter, esc or one of the space-separated KEYS.
+tui_list() {
+    local draw=1 i
+    L_OFF=0
+    list_show
+    list_move 0
+    while :; do
+        if ((RESIZED)); then tui_size; draw=1; fi
+        L_CUR=${L_SHOWN[L_POS]-0}
+        ((!draw)) || list_draw
+        draw=0
+        tui_key 0.5 || continue
+        draw=1
+        if ((L_TYPING)); then
+            case $KEY in
+                enter) L_TYPING=0; continue ;;
+                esc) L_TYPING=0 L_FILTER=""; list_show; continue ;;
+                backspace) L_FILTER=${L_FILTER%?}; list_show; continue ;;
+                space | none) continue ;;
+                ?) L_FILTER+=$KEY; list_show; continue ;;
+            esac
+        fi
+        L_CUR=${L_SHOWN[L_POS]-0} L_KEY=$KEY
+        [[ " ${1-} " != *" $KEY "* ]] || return 0
+        case $KEY in
+            up) list_move -1 ;;
+            down) list_move 1 ;;
+            pgup) list_move -10 ;;
+            pgdn) list_move 10 ;;
+            home) list_move -99999 ;;
+            end) list_move 99999 ;;
+            space) if ((${#L_SHOWN[@]})); then list_toggle "$L_CUR"; fi ;;
+            a) ((!L_BOX || ${#L_STATE[@]} == 0)) || list_all ;;
+            /) ((!L_BOX)) || L_TYPING=1 ;;
+            enter) ((${#L_SHOWN[@]} == 0)) || return 0 ;;
+            esc) return 0 ;;
+        esac
+    done
+}
+
+# tui_choose DEFAULT CHOICE... — show the lines in L_TOP and a menu; REPLY is the chosen index, or
+# empty after esc.
+tui_choose() {
+    local lines=("${L_TOP[@]}")
+    list_reset
+    L_TOP=("${lines[@]}" "") L_CUR=$1 L_HELP="↑↓ move   Enter choose   Esc back"
+    shift
+    L_ITEMS=("$@")
+    tui_list
+    REPLY=$L_CUR
+    [[ $L_KEY == enter ]] || REPLY=""
+}
+
+# tui_prompt LABEL DEFAULT — edit one line at the bottom of the screen (readline: Tab completes
+# paths). REPLY is the answer.
+tui_prompt() {
+    stty "$TUI_STTY"
+    printf '\e[%d;1H\e[J\e[?25h\e[?7h %s\n' "$((ROWS - 1))" "$1"
+    IFS= read -rei "$2" -p " > " REPLY || REPLY=$2
+    stty -echo -icanon
+    printf '\e[?25l\e[?7l'
+}
+
+# ---------------------------------------------------------------------------
+# TUI: running a job
+# ---------------------------------------------------------------------------
+JOB_LINES=() JOB_VIEW=() JOB_FD="" JOB_PART=""
+
+# job_wrap LINE — add a line of output to the view, wrapped at the width of the screen. An address that
+# would be cut in two goes on its own line, so that terminals still recognise it as a link.
+job_wrap() {
+    local text=$1 width=$((COLS - 2)) url
+    if ((${#text} > width)) && [[ $text =~ ^(.*[^ ].*)(https://[^ ]+)$ ]] && url=${BASH_REMATCH[2]} &&
+        ((${#url} + 6 <= width)); then
+        job_wrap "${BASH_REMATCH[1]}"
+        text="      $url"
+    fi
+    while ((${#text} > width)); do
+        JOB_VIEW+=("${text:0:width}")
+        text="      ${text:width}"
+    done
+    JOB_VIEW+=("$text")
+}
+
+# job_read — take over what the job has written since the last call. Returns 1 when that is nothing.
+job_read() {
+    local line got=1 n=0
+    while ((n < 500)); do
+        if IFS= read -r line <&"$JOB_FD"; then
+            line=${JOB_PART}${line} JOB_PART="" got=0 n=$((n + 1))
+            line=${line//$'\t'/ }
+            line=${line//[[:cntrl:]]/}
+            JOB_LINES+=("$line")
+            job_wrap "$line"
+        else
+            JOB_PART+=$line
+            break
+        fi
+    done
+    return "$got"
+}
+
+# job_draw TITLE OFFSET HELP — show the output from line OFFSET on.
+job_draw() {
+    local i line sgr
+    frame_begin
+    put " $1" 1
+    for ((i = $2; i < ${#JOB_VIEW[@]} && Y < ROWS - 1; i++)); do
+        line=${JOB_VIEW[i]} sgr=""
+        case $line in
+            "  ✓"* | "  [x]"*) sgr=$C_GOOD ;;
+            "  ✗"* | "  [?]"*) sgr=$C_BAD ;;
+            "  ⚠"*) sgr=$C_WARN ;;
+            "  →"*) sgr=$C_INFO ;;
+            "  ↳"*) sgr=4 ;;
+            "    [dry-run]"* | "    | "*) sgr=2 ;;
+            "--- "*) sgr=1 ;;
+        esac
+        put " $line" "$sgr"
+    done
+    frame_end "$3"
+}
+
+# tui_job TITLE TOTAL COMMAND... — run COMMAND with its output on this screen (and in the --output
+# file). It gets a subshell with its own process group, temporary directory and signal handling, just
+# like a run from the command line; TOTAL is the number of repositories, for the progress display.
+tui_job() {
+    local title=$1 total=$2 log="$TMP_DIR/job.log" rc="" top=0 follow=1 room state line draw=1 help done_count
+    shift 2
+    : >"$log"
+    JOB_LINES=() JOB_VIEW=() JOB_PART=""
+    set -m
+    (
+        set +m
+        TUI_ON=0 CHILD="" LC_ALL=C SUMMARY_DONE=0
+        exec >"$log" 2>&1 </dev/null
+        TMP_DIR=$(mktemp -d "$TMP_DIR/job.XXXXXX")
+        ERR_FILE="$TMP_DIR/stderr"
+        trap on_exit EXIT
+        trap on_signal INT TERM HUP
+        trap - WINCH
+        [[ -z $OUTPUT ]] || open_output "$OUTPUT"
+        "$@"
+        exit 0
+    ) &
+    CHILD=$!
+    set +m
+    exec {JOB_FD}<"$log"
+    while :; do
+        if ((RESIZED)); then
+            tui_size
+            JOB_VIEW=() draw=1
+            for line in "${JOB_LINES[@]}"; do job_wrap "$line"; done
+        fi
+        if job_read; then draw=1; fi
+        if [[ -z $rc ]] && ! kill -0 "$CHILD" 2>/dev/null; then
+            rc=0
+            wait "$CHILD" || rc=$?
+            CHILD="" draw=1
+            continue                     # the last lines may have come after job_read
+        fi
+        room=$((ROWS - 5))
+        if ((follow)); then top=$((${#JOB_VIEW[@]} - room)); fi
+        ((top <= ${#JOB_VIEW[@]} - room)) || top=$((${#JOB_VIEW[@]} - room))
+        ((top >= 0)) || top=0
+        if ((draw)); then
+            done_count=0
+            for line in "${JOB_LINES[@]}"; do [[ $line != "--- "* ]] || done_count=$((done_count + 1)); done
+            case $rc in
+                "") state="running, $done_count of $total" ;;
+                0) state="done" ;;
+                130) state="stopped" ;;
+                *) state="finished with failures" ;;
+            esac
+            help="Ctrl-C stop   ↑↓ PgUp PgDn scroll"
+            [[ -z $rc ]] || help="Enter back   s save to text file   ↑↓ PgUp PgDn scroll"
+            job_draw "$title: $state" "$top" "$help"
+            draw=0
+        fi
+        tui_key "$([[ -n $rc ]] && echo 0.5 || echo 0.1)" || continue
+        draw=1
+        case $KEY in
+            up) top=$((top > 0 ? top - 1 : 0)) follow=0 ;;
+            down) top=$((top + 1)) follow=0 ;;
+            pgup) top=$((top > room ? top - room : 0)) follow=0 ;;
+            pgdn) top=$((top + room)) follow=0 ;;
+            home) top=0 follow=0 ;;
+            end) follow=1 ;;
+            s)
+                if [[ -n $rc ]]; then
+                    if job_save "$log"; then title="$title, saved to $OUTPUT_FILE"; fi
+                    RESIZED=1            # the prompt has scrolled the screen
+                fi
+                ;;
+            enter | esc | q) [[ -z $rc ]] || break ;;
+        esac
+    done
+    exec {JOB_FD}<&-
+}
+
+# job_save LOG — ask for a file and append the output of the finished job to it.
+job_save() {
+    tui_prompt "Folder or file name for the text file:" "${OUTPUT:-$PWD/}"
+    [[ -n $REPLY ]] || return 1
+    if start_output_file "$REPLY" && cat "$1" >>"$OUTPUT_FILE"; then return 0; fi
+    L_TOP=(" $OUTPUT_ERR")
+    tui_choose 0 "OK"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# TUI: screens
+# ---------------------------------------------------------------------------
+REPO_NAMES=() REPO_INFO=() REPO_ON=()
+
+# tui_login — check the login; offer gh auth login until it works. Returns 1 when the user gives up.
+tui_login() {
+    while :; do
+        tui_message "Checking your GitHub login…"
+        if check_login 2>/dev/null; then return 0; fi
+        L_TOP=()
+        top_wrap "$LOGIN_ERR"
+        [[ -z ${GH_TOKEN-}${GITHUB_TOKEN-} ]] ||
+            top_wrap "GH_TOKEN or GITHUB_TOKEN is set and used instead of a saved login. Unset it to log in here."
+        tui_choose 0 "Log in now" "Try again" "Quit"
+        case $REPLY in
+            0)
+                tui_leave
+                # shellcheck disable=SC2086  # a command line on purpose
+                env -u GH_PROMPT_DISABLED $LOGIN_CMD ${GH_HOST:+--hostname "$GH_HOST"} || true
+                read -rsp "Press Enter to go back to harden-github" || true
+                tui_enter
+                ;;
+            1) ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+# tui_load_repos — list the repositories of $OWNER; the ones from --repo are preselected.
+tui_load_repos() {
+    local name info r i
+    while :; do
+        tui_message "Reading the list of repositories…"
+        if query_repos nameWithOwner,isFork,isPrivate \
+            '.[] | [.nameWithOwner, (if .isPrivate then "private" else "public" end) + (if .isFork then ", fork" else "" end)] | @tsv' \
+            2>/dev/null; then
+            break
+        fi
+        L_TOP=(" Listing repositories failed: $(tr '\n' ' ' <"$ERR_FILE")")
+        tui_choose 0 "Try again" "Back"
+        [[ $REPLY == 0 ]] || { LISTING=""; break; }
+    done
+    REPO_NAMES=() REPO_INFO=() REPO_ON=()
+    while IFS=$'\t' read -r name info; do
+        [[ $name =~ $REPO_RE ]] || continue
+        REPO_NAMES+=("$name") REPO_INFO+=("$info") REPO_ON+=(off)
+    done <<<"$LISTING"
+    for r in "${REPOS[@]}"; do
+        for ((i = 0; i < ${#REPO_NAMES[@]}; i++)); do
+            [[ ${REPO_NAMES[i],,} != "${r,,}" ]] || break
+        done
+        if ((i == ${#REPO_NAMES[@]})); then REPO_NAMES+=("$r") REPO_INFO+=("from --repo"); fi
+        REPO_ON[i]=on
+    done
+}
+
+# The flags dropdown: option, explanation, variable that holds it ("ci=MODE" for --ci).
+readonly FLAG_ROWS=(
+    "--dependabot|alerts, updates, dependabot.yml|DO_DEPENDABOT"
+    "--codeql|code scanning, default setup|DO_CODEQL"
+    "--actions|read-only token, approval for fork PRs|DO_ACTIONS"
+    "--immutable-releases|future releases cannot be changed|DO_IMMUTABLE"
+    "--ci auto|new CI: on release if container, else push|ci=auto"
+    "--ci push|new CI: on every pull request and push|ci=push"
+    "--ci release|new CI: only when a release is published|ci=release"
+    "--trivy|vulnerability scan along with the CI|DO_TRIVY"
+    "--trivy-weekly|vulnerability scan every Monday|DO_TRIVY_WEEKLY"
+    "--require-pr|default branch only by pull request|DO_REQUIRE_PR"
+    "--protect-tags|v* tags cannot be moved or deleted|DO_PROTECT_TAGS"
+    "--pin-actions|actions must be pinned to a commit SHA|DO_PIN_ACTIONS"
+    "--skip-forks|leave forked repositories alone|SKIP_FORKS"
+)
+
+# flag_state VAR — "on" or "off" for the third column of FLAG_ROWS.
+flag_state() {
+    REPLY=off
+    if [[ $1 == ci=* ]]; then
+        [[ $CI_MODE != "${1#ci=}" ]] || REPLY=on
+    else
+        [[ ${!1} != 1 ]] || REPLY=on
+    fi
+}
+
+# flags_text — the chosen flags as they would be typed.
+flags_text() {
+    local row text=""
+    for row in "${FLAG_ROWS[@]}"; do
+        flag_state "${row##*|}"
+        [[ $REPLY != on ]] || text+="${text:+ }${row%%|*}"
+    done
+    REPLY=${text:-baseline only}
+}
+
+# tui_pick_flags — the flags dropdown. The baseline is shown, but cannot be switched off.
+tui_pick_flags() {
+    local row i=0 var text
+    list_open 2
+    L_ITEMS=("baseline") L_STATE=(fixed) L_NOTES=("always: branch, secret scanning, reporting")
+    L_CUR=1
+    for row in "${FLAG_ROWS[@]}"; do
+        flag_state "${row##*|}"
+        L_ITEMS+=("${row%%|*}") L_STATE+=("$REPLY")
+        text=${row#*|}
+        L_NOTES+=("${text%|*}")
+        i=$((i + 1))
+        [[ ${row##*|} != ci=* ]] || L_GROUP[i]=ci
+    done
+    tui_list
+    [[ $L_KEY == enter ]] || return 0
+    CI_MODE="" i=0
+    for row in "${FLAG_ROWS[@]}"; do
+        i=$((i + 1)) var=${row##*|}
+        if [[ $var != ci=* ]]; then
+            printf -v "$var" '%d' "$([[ ${L_STATE[i]} == on ]] && echo 1 || echo 0)"
+        elif [[ ${L_STATE[i]} == on ]]; then
+            CI_MODE=${var#ci=}
+        fi
+    done
+}
+
+# tui_pick_repos — the repositories dropdown.
+tui_pick_repos() {
+    list_open 1
+    L_ITEMS=("${REPO_NAMES[@]}") L_NOTES=("${REPO_INFO[@]}") L_STATE=("${REPO_ON[@]}")
+    L_HELP="Space select   a all/none   / filter   Enter done   Esc cancel"
+    ((${#L_ITEMS[@]})) || L_NOTES=()
+    tui_list
+    [[ $L_KEY != enter ]] || REPO_ON=("${L_STATE[@]}")
+}
+
+# selected_repos — names of the selected repositories in SELECTED.
+SELECTED=()
+selected_repos() {
+    local i
+    SELECTED=()
+    for ((i = 0; i < ${#REPO_NAMES[@]}; i++)); do
+        [[ ${REPO_ON[i]} != on ]] || SELECTED+=("${REPO_NAMES[i]}")
+    done
+}
+
+# form_fields — labels and values of the four fields of the main screen in FORM.
+FORM=()
+form_fields() {
+    local width=$((COLS - 26)) value flags
+    selected_repos
+    flags_text
+    flags=$REPLY
+    case ${#SELECTED[@]} in
+        0) value="none selected" ;;
+        1) value=${SELECTED[0]} ;;
+        "${#REPO_NAMES[@]}") value="all ${#SELECTED[@]} repositories" ;;
+        *) value="${#SELECTED[@]} of ${#REPO_NAMES[@]} selected" ;;
+    esac
+    FORM=()
+    for value in "${OWNER:-$LOGIN}" "$value" "$flags" "${OUTPUT:-off}"; do
+        fit "$value" "$((width > 60 ? 60 : width))"
+        FORM+=("$REPLY")
+    done
+    FORM=("[ ${FORM[0]}   ]" "[ ${FORM[1]} ▾ ]" "[ ${FORM[2]} ▾ ]" "[ ${FORM[3]}   ]")
+}
+readonly FORM_LABELS=("Owner" "Repositories" "Flags" "Text file")
+
+# list_open FIELD — prepare the list widget as the dropdown of a field of the main screen.
+list_open() {
+    local i
+    form_fields
+    list_reset
+    for ((i = 0; i <= $1; i++)); do
+        fit "${FORM_LABELS[i]}" 13
+        L_TOP+=("   $REPLY  ${FORM[i]}")
+    done
+    L_BOX=1 L_HELP="Space select   / filter   Enter done   Esc cancel"
+}
+
+# batch DRY STATUS — main() for the selected repositories, inside tui_job.
+batch() {
+    ((!$1)) || DRY_RUN=1
+    DO_STATUS=$2 REPOS=("${SELECTED[@]}")
+    main
+}
+
+# tui_batch preview|apply|show — run the chosen flags for the selected repositories.
+tui_batch() {
+    local i count
+    selected_repos
+    count=${#SELECTED[@]}
+    if ((count == 0)); then
+        L_TOP=(" No repository is selected. Open \"Repositories\" and select some with Space.")
+        tui_choose 0 "OK"
+        return 0
+    fi
+    case $1 in
+        preview) tui_job "Preview for $count repositories (nothing is changed)" "$count" batch 1 0; return 0 ;;
+        show) tui_job "Current settings of $count repositories" "$count" batch 0 1; return 0 ;;
+    esac
+    flags_text
+    L_TOP=(" Apply to $count repositories:")
+    for ((i = 0; i < count && i < 8; i++)); do L_TOP+=("   ${SELECTED[i]}"); done
+    ((count <= 8)) || L_TOP+=("   … and $((count - 8)) more")
+    L_TOP+=("" " Always: block force pushes to and deletion of the default branch (also for admins),"
+        "         secret scanning, private vulnerability reporting" " Flags:  $REPLY")
+    tui_choose 0 "Apply" "Cancel"
+    [[ $REPLY != 0 ]] || tui_job "Applying to $count repositories" "$count" batch 0 0
+}
+
+# change_repo KEY=STATE... — apply_settings for $R, inside tui_job.
+change_repo() {
+    SUMMARY_DONE=1                       # one repository: its own lines say it all
+    n_total=1
+    process_repo "$R" apply_settings "$@" || true
+    ((n_fail == 0)) || exit 1
+}
+
+# top_wrap TEXT — add TEXT to L_TOP, wrapped between words, so that all of it can be read.
+top_wrap() {
+    local word line=" "
+    for word in $1; do
+        if ((${#line} + ${#word} + 2 > COLS)); then L_TOP+=("$line") line="  "; fi
+        line+=" $word"
+    done
+    L_TOP+=("$line")
+}
+
+# tui_apply_settings — confirm and make the changes marked in the list widget to $R. Returns 1 when
+# the user goes back.
+tui_apply_settings() {
+    local i on="" off="" weaker=0 replaced=0
+    local -a changes=()
+    for ((i = 0; i < ${#SETTINGS[@]}; i++)); do
+        [[ ${L_STATE[i]} != "${L_WAS[i]}" ]] || continue
+        changes+=("${SETTINGS[i]}=${L_STATE[i]}")
+        if [[ ${L_STATE[i]} == on ]]; then
+            on+="${on:+; }${L_ITEMS[i]}"
+        else
+            off+="${off:+; }${L_ITEMS[i]}"
+            case ${SETTINGS[i]} in ci_*) replaced=1 ;; *) weaker=1 ;; esac
+        fi
+    done
+    ((${#changes[@]})) || return 1
+    L_TOP=(" Change $R:" "")
+    [[ -z $off ]] || top_wrap "Turn OFF: $off"
+    ((!weaker)) || top_wrap "This makes the repository less secure."
+    ((!replaced)) || top_wrap "$CI_FILE is replaced or removed; edits you made to it stay only in the git history."
+    [[ -z $on ]] || top_wrap "Turn on: $on"
+    tui_choose "$weaker" "Apply ${#changes[@]} change(s)" "Back"
+    [[ $REPLY == 0 ]] || return 1
+    tui_job "Changing $R" 1 change_repo "${changes[@]}"
+}
+
+# tui_settings INDEX — show the settings of one repository after the other; Space marks changes, which
+# are made together. REPLY is the index of the last repository shown.
+tui_settings() {
+    local i=$1 n=${#REPO_NAMES[@]} key rc cur=0 reload=1 step
+    local SKIP_FORKS=0
+    while :; do
+        if ((reload)); then
+            R=${REPO_NAMES[i]} rc=0 TREE=""
+            tui_message "Reading the settings of $R…"
+            load_repo >"$TMP_DIR/load" 2>/dev/null || rc=$?
+            ((rc != 0)) || load_settings
+            list_reset
+            L_CUR=$cur reload=0
+            if ((rc)); then
+                L_ITEMS=("Try again")
+            else
+                for key in "${SETTINGS[@]}"; do
+                    L_ITEMS+=("${SETTING_LABEL[$key]}") L_NOTES+=("${S_NOTE[$key]}") L_STATE+=("${S_STATE[$key]}")
+                    [[ $key == ci_* ]] && L_GROUP+=(ci) || L_GROUP+=("")
+                done
+                L_WAS=("${L_STATE[@]}")
+            fi
+        fi
+        L_TOP=(" Repository $((i + 1)) of $n:  ${REPO_NAMES[i]}   (${REPO_INFO[i]:-?})" " ${R_URL:-}" "")
+        ((rc == 0)) || L_TOP+=("$(<"$TMP_DIR/load")" "")
+        L_DETAIL=1 L_HELP="Space on/off   Enter apply   ←→ other repo   r reload   Esc back"
+        tui_list "left right r"
+        cur=$L_CUR
+        case $L_KEY in
+            left | right | esc)
+                step=0
+                case $L_KEY in left) step=-1 ;; right) step=1 ;; esac
+                key=$L_KEY
+                if [[ ${L_STATE[*]} != "${L_WAS[*]}" ]] && ! tui_discard; then continue; fi
+                REPLY=$i
+                [[ $key != esc ]] || return 0
+                i=$(((i + step + n) % n)) reload=1
+                ;;
+            r) reload=1 ;;
+            enter)
+                if ((rc)); then
+                    reload=1
+                elif tui_keep tui_apply_settings; then
+                    reload=1
+                fi
+                ;;
+        esac
+    done
+}
+
+# tui_keep COMMAND — run a screen that uses the list widget and restore the widget when it fails.
+tui_keep() {
+    local items=("${L_ITEMS[@]}") notes=("${L_NOTES[@]}") state=("${L_STATE[@]}") was=("${L_WAS[@]}")
+    local group=("${L_GROUP[@]}") cur=$L_CUR
+    if "$@"; then return 0; fi
+    list_reset
+    L_ITEMS=("${items[@]}") L_NOTES=("${notes[@]}") L_STATE=("${state[@]}") L_WAS=("${was[@]}")
+    L_GROUP=("${group[@]}") L_CUR=$cur
+    return 1
+}
+
+# tui_discard — ask whether marked changes may be dropped. Returns 1 for no, with the list intact.
+tui_discard() {
+        ask() {
+        L_TOP=(" You marked changes to $R that are not applied yet.")
+        tui_choose 0 "Go back to them" "Drop them"
+        [[ $REPLY == 1 ]]
+    }
+    tui_keep ask
+}
+
+# tui_browse — choose a repository, look at it, come back to the list.
+tui_browse() {
+    local cur=0
+    if ((${#REPO_NAMES[@]} == 0)); then
+        L_TOP=(" No repositories found for ${OWNER:-$LOGIN}.")
+        tui_choose 0 "OK"
+        return 0
+    fi
+    while :; do
+        list_reset
+        L_TOP=(" Browse: choose a repository to see and change its settings" "")
+        L_ITEMS=("${REPO_NAMES[@]}") L_NOTES=("${REPO_INFO[@]}")
+        L_BOX=1 L_CUR=$cur L_HELP="↑↓ move   / filter   Enter open   Esc back"
+        tui_list
+        [[ $L_KEY == enter ]] || return 0
+        tui_settings "$L_CUR"
+        cur=$REPLY
+    done
+}
+
+# tui_set_output — edit the text file setting; what cannot be written is refused right away.
+tui_set_output() {
+    tui_prompt "Text file: folder (automatic name) or file name; empty = off:" "${OUTPUT:-$PWD/}"
+    if [[ -z $REPLY ]]; then OUTPUT=""; return 0; fi
+    local typed=$REPLY
+    if resolve_output "$typed" && [[ -w ${OUTPUT_FILE%/*}/ && (! -e $OUTPUT_FILE || -w $OUTPUT_FILE) ]]; then
+        OUTPUT=$typed
+        [[ -d ${typed/#\~/$HOME} || $typed == */ ]] || OUTPUT=$OUTPUT_FILE
+        return 0
+    fi
+    L_TOP=(" ${OUTPUT_ERR:-cannot write to $OUTPUT_FILE}")
+    tui_choose 0 "OK"
+}
+
+# tui_set_owner — another user or organization.
+tui_set_owner() {
+    tui_prompt "User or organization whose repositories to list:" "${OWNER:-$LOGIN}"
+    [[ $REPLY != "${OWNER:-$LOGIN}" && -n $REPLY ]] || return 0
+    if [[ ! $REPLY =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+        L_TOP=(" Not a valid user or organization name.")
+        tui_choose 0 "OK"
+        return 0
+    fi
+    OWNER=$REPLY REPOS=()
+    [[ ${OWNER,,} != "${LOGIN,,}" ]] || OWNER=""
+    tui_load_repos
+}
+
+# tui_main — the main screen.
+tui_main() {
+    local cur=1 i
+    SUMMARY_DONE=1                       # only jobs have a summary
+    # Character widths need a UTF-8 locale; jobs go back to the C locale of the command line.
+    if [[ $(LC_ALL=C.UTF-8; i=→; echo "${#i}") == 1 ]] 2>/dev/null; then LC_ALL=C.UTF-8; fi
+    [[ -n $USER_NO_COLOR ]] || C_GOOD=32 C_BAD=31 C_WARN=33 C_INFO=36
+    trap 'RESIZED=1' WINCH
+    trap tui_on_int INT
+    trap 'TUI_ERR="line $LINENO: $BASH_COMMAND"' ERR
+    tui_enter
+    tui_login || return 0
+    tui_load_repos
+    while :; do
+        form_fields
+        list_reset
+        L_CUR=$cur L_HELP="↑↓ move   Enter open   q quit"
+        L_ITEMS=("${FORM_LABELS[@]}" "" "Preview" "Apply" "Show settings" "Browse" "Quit")
+        L_NOTES=("${FORM[@]}" "" "dry run: show what would change"
+            "make the changes" "list the current settings of the selected repos"
+            "one repo at a time: see and change its settings" "")
+        tui_list "q"
+        cur=$L_CUR
+        [[ $L_KEY != q ]] || return 0
+        [[ $L_KEY == enter ]] || continue
+        case $cur in
+            0) tui_set_owner ;;
+            1) tui_pick_repos ;;
+            2) tui_pick_flags ;;
+            3) tui_set_output ;;
+            5) tui_batch preview ;;
+            6) tui_batch apply ;;
+            7) tui_batch show ;;
+            8) tui_browse ;;
+            9) return 0 ;;
+        esac
+    done
+}
+
 # One line on purpose: bash reads scripts as it goes, and this one may be updated while running.
-main; exit 0
+if ((TUI)); then tui_main; else run_cli; fi; exit 0
