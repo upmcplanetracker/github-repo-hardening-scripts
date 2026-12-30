@@ -36,6 +36,7 @@ Options
 | `--protect-tags` | `v*` tags cannot be moved or deleted (see below) |
 | `--pin-actions` | Only actions pinned to a commit SHA may run (see below) |
 | `--strict` | `--require-pr --protect-tags --pin-actions` |
+| `-y`, `--yes` | Do not ask before making changes (see "Plan and confirmation") |
 | `-n`, `--dry-run` | Read the current state and print the writes it would make, without making them |
 | `-V`, `--version` | Show the version |
 | `-h`, `--help` | Show usage |
@@ -58,6 +59,17 @@ line below the list says why. In a dropdown, `a` selects all, `/` filters. `Ctrl
 Browse is the only place where the script turns things off. It works on GitHub's own settings and on the
 files the script made itself. Your own workflows, `dependabot.yml`, tag rulesets and CodeQL workflows are
 shown, never changed. Turning branch protection settings off keeps the other rules.
+
+Plan and confirmation
+---------------------
+
+Every run starts with its plan: the steps, in order, and the repositories. It goes through the repositories
+once and does all steps for one before it moves on to the next.
+
+A run that makes changes then asks `[y/N]`. Anything but `y` or `yes` stops it, with nothing changed and exit
+code 1. It only asks when standard input is a terminal, so cron jobs, systemd services and scripts fed by a
+pipe run as before. `--yes` skips the question, `--dry-run` and `--status` never ask, and the menus have their
+own confirmation.
 
 Text file (`--output`)
 ----------------------
@@ -235,10 +247,15 @@ Each step prints `✓` (compliant or changed), `→` (dry run: would change), `�
 available for this repository or plan, or needs your attention) or `✗` (failure, followed by the HTTP status and GitHub's
 message). A repository that was changed, or would be in a dry run, ends with `↳` and its web address.
 
+With more than one repository, a progress line follows each of them. The estimate is the average time per
+repository so far, times the number that are left:
+
+    [1/28] elapsed 14s, est. time left 6m 18s, est. finish 10:44 AM
+
 | Code | Meaning |
 |---|---|
 | 0 | Every repository is compliant, or compliant with notices |
-| 1 | One or more repositories failed (listed in the summary) or were not processed |
+| 1 | One or more repositories failed (listed in the summary) or were not processed, or you answered no |
 | 2 | Usage error, output file that cannot be written, missing dependency, authentication failure or listing failure |
 | 130 | Interrupted |
 
