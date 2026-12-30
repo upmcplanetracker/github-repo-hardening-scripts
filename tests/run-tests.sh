@@ -891,6 +891,100 @@ if ! PATH="$T/bin:/usr/bin:/bin" command -v sudo >/dev/null; then
 fi
 unprotect
 
+# run_install ARGS... — run a copy of the script in $T/src with $T as HOME and a PATH without ~/.local/bin.
+run_install() {
+    mkdir -p "$T/src"
+    [[ -e $T/src/harden-github ]] || cp "$REAL_SCRIPT" "$T/src/harden-github"
+    OUT=$(cd "$T/src" && PATH="${IN_PATH:+$IN_PATH:}$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" HOME="$T" \
+        "${AS_USER[@]}" ./harden-github "$@" 2>&1 </dev/null)
+    RC=$?
+}
+IN_PATH=""
+
+TEST="--install into ~/.local/bin"
+setup
+run_install --install --dry-run
+check "dry run: exit 0" test "$RC" -eq 0
+check "dry run: says where" grep -q "^Would install harden-github .* as $T/.local/bin/harden-github$" <<<"$OUT"
+check "dry run: nothing created" test ! -e "$T/.local"
+run_install --install
+dest=$T/.local/bin/harden-github
+check "exit 0" test "$RC" -eq 0
+check "same file" same "$dest" "$REAL_SCRIPT"
+check "executable" test "$(stat -c %a "$dest")" = 755
+check "nothing else left behind" test "$(find "$T/.local" -type f | wc -l)" -eq 1
+check "no GitHub calls, no summary" test "$(wc -l <"$T/calls") $(grep -c '=====' <<<"$OUT")" = "0 0"
+check "not in PATH: says so" grep -q "$T/.local/bin is not in your PATH yet" <<<"$OUT"
+check "says how to reload" grep -qx "    source ~/.bashrc" <<<"$OUT"
+check ".bashrc is left to the user" test ! -e "$T/.bashrc"
+# Do what it says, in a new bash.
+sed -n 's/^    //p' <<<"$OUT" >"$T/advice"
+found=$(cd / && HOME="$T" bash -c '. "$1"; command -v harden-github; harden-github --version' - "$T/advice")
+check "its commands work" test "$found" = "$dest"$'\n'"$("$REAL_SCRIPT" --version)"
+run_install --install
+check "again: already installed" grep -q "is already installed as $dest" <<<"$OUT"
+check "again: line in ~/.bashrc found, only reload" test "$(grep -c '^    echo' <<<"$OUT") $(grep -c '^    source' <<<"$OUT")" = "0 1"
+check "again: no backup" test ! -e "$dest.bak"
+IN_PATH=$T/.local/bin/ run_install --install
+check "in PATH: says so" grep -q "is in your PATH, so this works from any directory" <<<"$OUT"
+check "in PATH: no ~/.bashrc advice, but hash -r" test "$(grep -c bashrc <<<"$OUT") $(grep -c 'hash -r' <<<"$OUT")" = "0 1"
+teardown
+
+TEST="--install into other directories"
+setup
+mkdir "$T/a dir"; echo old >"$T/a dir/harden-github"
+run_install --install "$T/a dir/"
+check "existing file replaced" same "$T/a dir/harden-github" "$REAL_SCRIPT"
+check "and kept" test "$(<"$T/a dir/harden-github.bak")" = old
+check "directory with a space" grep -qF "echo 'export PATH=\"\$HOME/a dir:\$PATH\"' >> ~/.bashrc" <<<"$OUT"
+IN_PATH=$T/one:$T/two; mkdir "$T/one"; cp "$REAL_SCRIPT" "$T/one/harden-github"
+run_install --install "$T/two"
+check "another copy comes first: says which" grep -q "But $T/one/harden-github comes first" <<<"$OUT"
+IN_PATH=""
+run_install --install=~/x
+check "~ after = is the home directory" test -x "$T/x/harden-github"
+run_install --install ../rel/sub
+check "relative, created" test -x "$T/rel/sub/harden-github"
+ln -s "$T/src/harden-github" "$T/one/link"; mkdir "$T/ln"; ln -s "$T/src/harden-github" "$T/ln/harden-github"
+run_install --install "$T/ln"
+check "a link to this script is as good" test -L "$T/ln/harden-github"
+rm "$T/bin/gh"; run_install --install "$T/nogh"
+check "works before gh is installed" test -x "$T/nogh/harden-github"
+teardown
+
+TEST="--install refuses what cannot work"
+setup
+mkdir -p "$T/d/harden-github"; touch "$T/file"
+for bad in "" "$T/a:b" "$T/a\$b" "$T/a\"b" "$T/d" "$T/file" "$T/file/sub"; do
+    run_install --install "$bad"
+    check "exit 2 for '$bad'" test "$RC" -eq 2
+done
+run_install --install --codeql
+check "not with other options" grep -q "cannot be combined" <<<"$OUT"
+OUT=$(PATH="$T/bin:$PATH" HOME="$T" bash -s -- --install <"$REAL_SCRIPT" 2>&1); RC=$?
+check "piped into bash: says to download it" grep -q "download it first" <<<"$OUT"
+if ((EUID == 0)); then
+    SUDO_USER=eric run_install --install
+    check "with sudo and no directory: exit 2" test "$RC" -eq 2
+    check "with sudo and no directory: says why" grep -q "without sudo" <<<"$OUT"
+    SUDO_USER=eric run_install --install "$T/system"
+    check "with sudo and a directory" test -x "$T/system/harden-github"
+fi
+check "nothing in the home directory" test ! -e "$T/.local"
+teardown
+
+TEST="--install where only root may write"
+protected; echo old >"$SCRIPT"
+run_install --install "$T/my bin" --dry-run
+check "dry run: mentions sudo, does not use it" test "$(grep -c '(with sudo)' <<<"$OUT") $(find "$T" -name sudo_calls | wc -l)" = "1 0"
+touch "$T/sudo_fails"; run_install --install "$T/my bin"
+check "no password: exit 2, unchanged" test "$RC $(<"$SCRIPT")" = "2 old"
+rm "$T/sudo_fails" "$T/sudo_calls"; run_install --install "$T/my bin"
+check "exit 0" test "$RC" -eq 0
+check "installed" same "$SCRIPT" "$REAL_SCRIPT"
+check "sudo once" test "$(grep -c SUDO "$T/sudo_calls")" = 1
+unprotect
+
 TEST="--update keeps the script when something is wrong"
 installed
 # shellcheck disable=SC2016  # jq filters
