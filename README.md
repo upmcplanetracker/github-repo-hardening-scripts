@@ -46,6 +46,8 @@ Only terminals that are already open need the `source`. If bash still starts an 
 
 *Update* in the menus, or `harden-github --update`, installs the newest release wherever the script is.
 
+To remove it: `harden-github --uninstall`. It shows what it deletes and asks first. Your repositories keep their settings.
+
 Dependabot and CodeQL
 ---------------------
 

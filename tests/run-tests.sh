@@ -985,6 +985,70 @@ check "installed" same "$SCRIPT" "$REAL_SCRIPT"
 check "sudo once" test "$(grep -c SUDO "$T/sudo_calls")" = 1
 unprotect
 
+# install_to DIR... — copies of the script in directories below $T.
+install_to() { local d; for d in "$@"; do mkdir -p "$T/$d"; cp "$REAL_SCRIPT" "$T/$d/harden-github"; done; }
+
+TEST="--uninstall the running copy"
+setup; install_to src one two
+echo mine >"$T/src/other"; cp "$REAL_SCRIPT" "$T/src/harden-github.bak"
+mkdir "$T/links"; ln -s "$T/src/harden-github" "$T/links/harden-github"
+IN_PATH=$T/links:$T/one
+run_install --uninstall --dry-run
+check "dry run: exit 0" test "$RC" -eq 0
+check "dry run: lists script, backup and link" test "$(grep -cxE "  $T/(src/harden-github|src/harden-github.bak|links/harden-github)" <<<"$OUT")" -eq 3
+check "dry run: nothing deleted" test -e "$T/src/harden-github"
+run_install --uninstall
+check "nobody to ask: exit 2, nothing deleted" test "$RC $(find "$T/src" "$T/links" -name 'harden*' | wc -l)" = "2 3"
+check "nobody to ask: says what to do" grep -q "add --yes" <<<"$OUT"
+OUT=$(cd "$T/src" && echo n | PATH="$T/bin:$PATH" HOME="$T" TMPDIR="$T" timeout 20 script -qec "./harden-github --uninstall" /dev/null 2>&1); RC=$?
+check "answered no: exit 1, nothing deleted" test "$RC $(find "$T/src" "$T/links" -name 'harden*' | wc -l)" = "1 3"
+run_install --uninstall --yes
+check "exit 0" test "$RC" -eq 0
+check "deleted, other files stay" test "$(find "$T/src" "$T/links" ! -type d) $(<"$T/src/other")" = "$T/src/other mine"
+check "the link is gone" test ! -L "$T/links/harden-github"
+check "names the copy that is left" grep -qxF "  $T/one/harden-github --uninstall $T/one" <<<"$OUT"
+check "that copy still there" same "$T/one/harden-github" "$REAL_SCRIPT"
+check "no GitHub calls" test ! -s "$T/calls"
+IN_PATH=""
+run_install --uninstall "$T/two" -y
+check "from a directory" test "$RC" = 0 -a ! -e "$T/two/harden-github"
+check "the running one stays" test -e "$T/src/harden-github"
+teardown
+
+TEST="--uninstall leaves alone what is not ours"
+setup; install_to src one; mkdir "$T/other" "$T/link"
+echo "somebody's" >"$T/other/harden-github"; echo mine >"$T/one/harden-github.bak"
+run_install --uninstall "$T/other" --yes
+check "another program: exit 2, still there" test "$RC $(<"$T/other/harden-github")" = "2 somebody's"
+run_install --uninstall "$T/one" --yes
+check "backup of another program stays" test "$(ls "$T/one") $(<"$T/one/harden-github.bak")" = "harden-github.bak mine"
+check "and it says so" grep -q "harden-github.bak is not a version of this script and stays" <<<"$OUT"
+run_install --uninstall "$T/one" --yes
+check "nothing there: exit 2" test "$RC" -eq 2
+ln -s "$T/src/harden-github" "$T/link/harden-github"
+run_install --uninstall "$T/link" --yes
+check "a link that is named: only the link" test ! -L "$T/link/harden-github" -a -e "$T/src/harden-github"
+run_install --uninstall --install
+check "not with other options" grep -q "cannot be combined" <<<"$OUT"
+git -C "$T/src" init -q && git -C "$T/src" add harden-github
+run_install --uninstall --yes
+check "git checkout: exit 2, stays" test "$RC" = 2 -a -e "$T/src/harden-github"
+ln -s "$T/src/harden-github" "$T/link/harden-github"
+IN_PATH=$T/link run_install --uninstall --yes
+check "link to a checkout: only the link" test "$RC" = 0 -a ! -L "$T/link/harden-github" -a -e "$T/src/harden-github"
+IN_PATH=""
+teardown
+
+TEST="--uninstall where only root may write"
+protected; cp "$SCRIPT" "$T/mine"
+touch "$T/sudo_fails"; run_as_user --uninstall --yes
+check "no password: exit 2, still there" test "$RC" = 2 -a -e "$SCRIPT"
+rm "$T/sudo_fails" "$T/sudo_calls"; run_as_user --uninstall --yes
+check "exit 0" test "$RC" -eq 0
+check "deleted" test ! -e "$SCRIPT"
+check "sudo once, only for rm" test "$(grep -c SUDO "$T/sudo_calls") $(grep -c 'SUDO -- rm -f -- ' "$T/sudo_calls")" = "1 1"
+unprotect
+
 TEST="--update keeps the script when something is wrong"
 installed
 # shellcheck disable=SC2016  # jq filters

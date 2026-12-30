@@ -38,6 +38,7 @@ Options
 | `--strict` | `--require-pr --protect-tags --pin-actions` |
 | `-y`, `--yes` | Do not ask before making changes (see "Plan and confirmation") |
 | `--install [DIR]` | Copy this script to `DIR`, by default `~/.local/bin` (see "Installing") |
+| `--uninstall [DIR]` | Delete this script, or the copy in `DIR` (see "Uninstalling") |
 | `--update` | Replace this script with its newest release (see "Updating") |
 | `-n`, `--dry-run` | Read the current state and print the writes it would make, without making them |
 | `-V`, `--version` | Show the version |
@@ -74,7 +75,6 @@ The script is one file and runs from any directory. `./harden-github --install` 
 * A different file that is already there is kept as `harden-github.bak`.
 * It does not change `~/.bashrc`. If `DIR` is not in your `PATH`, it prints the commands that add it.
 * It needs no login and no network. `--install --dry-run` only shows what it would do.
-* To remove it: `rm ~/.local/bin/harden-github`, and `harden-github.bak` if there is one.
 
 **Reloading bash.** A terminal that is already open keeps its old `PATH`:
 
@@ -85,6 +85,22 @@ The script is one file and runs from any directory. `./harden-github --install` 
 | to see which copy is started | `type -a harden-github` |
 
 Other shells have their own startup file, such as `~/.zshrc`.
+
+Uninstalling
+------------
+
+`harden-github --uninstall` deletes the copy that is started, `--uninstall DIR` the one in `DIR`. It lists the files
+and asks first. Without a terminal it needs `--yes`. `--uninstall --dry-run` only lists them.
+
+* It deletes the script, its `harden-github.bak`, and links to it in your `PATH`. Where only root may write, it
+  asks for `sudo`, and only for that.
+* A git checkout stays; only links to it are deleted. So does a file named `harden-github`, or a
+  `harden-github.bak`, that is not a version of this script.
+* **It does not undo any hardening.** Settings and workflows in your repositories stay. To turn something off, use
+  Browse in the menus before you uninstall.
+* These stay too: text files from `--output`, the login of `gh` (`gh auth logout`), and the `PATH` line in
+  `~/.bashrc`, which other programs may need.
+* If another copy is left in your `PATH`, it says how to delete that one.
 
 Updating
 --------
