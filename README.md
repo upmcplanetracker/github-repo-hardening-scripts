@@ -1,9 +1,11 @@
 Repo Hardener
 =============
 
-One script (`harden-github`) that applies a security baseline to every non-archived repository you own, using the GitHub CLI: default-branch protection, secret scanning with push protection, and private vulnerability reporting. Dependabot, CodeQL, GitHub Actions hardening and immutable releases are opt-in flags.
+One script (`harden-github`) that applies a security baseline to every non-archived repository you own, using the GitHub CLI: default-branch protection, secret scanning with push protection, and private vulnerability reporting. Dependabot, CodeQL, a CI workflow, Trivy scans, GitHub Actions hardening and more are opt-in.
 
-It is safe to re-run: every setting is read before it is written, existing branch-protection rules are kept, and no security feature is ever turned off. (Force pushes to the default branch, and deleting it, are blocked.)
+Use it from the command line, or with menus (`--tui`): pick repositories and flags, preview, apply, or go through your repositories one by one and turn single settings on or off.
+
+It is safe to re-run: every setting is read before it is written, existing branch-protection rules are kept, and the command line never turns a security feature off. Only the menus can, for one repository at a time and after asking. (Force pushes to the default branch, and deleting it, are blocked.)
 
 > **AI notice:** this project was written with heavy help from Claude (Anthropic). Review the script before running it against your account, and try `--dry-run` first.
 
@@ -11,13 +13,14 @@ Quick start
 -----------
 
     sudo apt install gh jq curl
-    gh auth login --scopes repo,security_events
+    gh auth login --scopes repo,security_events,workflow
     curl -fsSLo harden-github https://raw.githubusercontent.com/upmcplanetracker/github-repo-hardening-scripts/main/harden-github
     chmod +x harden-github
+    ./harden-github --tui                # menus
+    ./harden-github --status             # list the current settings
     ./harden-github --dry-run            # show what would change
     ./harden-github                      # baseline only
-    ./harden-github --dependabot --codeql
-    ./harden-github --immutable-releases
+    ./harden-github --dependabot --codeql --output ~/logs/
 
 Dependabot and CodeQL
 ---------------------

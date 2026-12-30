@@ -7,10 +7,16 @@
 # a transport failure. Unmatched requests get 404. Every call is appended to $FAKE_GH_DIR/calls
 # as "METHOD PATH BODY". `gh repo list` prints $FAKE_GH_DIR/repo_list, or fails if
 # $FAKE_GH_DIR/repo_list_fail exists. $FAKE_GH_DIR/headers holds extra headers for error responses.
+# If $FAKE_GH_DIR/logged_out exists, every call fails the way gh does without a login (exit 4).
 # Like the real gh, output is coloured (unparseable) when GH_FORCE_TTY is set.
 set -euo pipefail
 d=${FAKE_GH_DIR:?FAKE_GH_DIR not set}
 
+if [[ -e $d/logged_out ]]; then
+    echo "LOGGED_OUT $*" >>"$d/calls"
+    echo "To get started with GitHub CLI, please run:  gh auth login" >&2
+    exit 4
+fi
 if [[ ${1-} == repo && ${2-} == list ]]; then
     echo "LIST repo list ${*:3}" >>"$d/calls"
     if [[ -e $d/repo_list_fail ]]; then
@@ -60,6 +66,7 @@ if [[ $status == 000 ]]; then
 fi
 printf 'HTTP/2.0 %s X\r\nContent-Type: application/json\r\n' "$status"
 [[ $status != 429 ]] || printf 'Retry-After: 1\r\n'
+[[ ! -e $d/scopes ]] || printf 'X-OAuth-Scopes: %s\r\n' "$(cat "$d/scopes")"
 if ((status >= 400)) && [[ -e $d/headers ]]; then sed 's/$/\r/' "$d/headers"; fi
 [[ -z ${GH_FORCE_TTY-} || -z $resp ]] || resp=$'\e[1;37m'$resp$'\e[m'
 printf '\r\n%s' "$resp"

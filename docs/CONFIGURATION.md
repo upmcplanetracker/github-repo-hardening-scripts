@@ -6,8 +6,11 @@ Requirements
 
 * bash 4.4 or newer, `gh`, `jq`, `base64`
 * `gh` authenticated as a user with **admin** rights on the target repositories
-  (`gh auth login --scopes repo,security_events`). `GH_TOKEN` / `GH_HOST` work as usual for `gh`.
-  The script checks this at startup by calling the API, not with `gh auth status`.
+  (`gh auth login --scopes repo,security_events,workflow`). `GH_TOKEN` / `GH_HOST` work as usual for `gh`.
+  The script checks this at startup by calling the API, not with `gh auth status`. The `workflow`
+  scope is only needed for `--ci` and `--trivy`; add it to an existing login with
+  `gh auth refresh --scopes workflow`.
+* For `--tui`: a terminal and `stty` (coreutils). Nothing else to install.
 * Optional: GNU `timeout` (coreutils). Without it, a hung API call is not cut off.
 
 Options
@@ -19,14 +22,51 @@ Options
 | `--owner NAME` | Every non-archived repository of user or organization `NAME`. An empty `NAME` is an error, not "all of mine" |
 | `--repo OWNER/NAME` | Only this repository. Repeat it for more than one. Cannot be combined with `--owner` |
 | `--skip-forks` | Leave forked repositories alone |
+| `--tui` | Menus instead of a plain run (see below). Other options given with it are preselected |
+| `-o PATH`, `--output PATH` | Also append the output to a text file (see below) |
+| `--status` | Only list the current settings of the repositories. Changes nothing |
 | `--dependabot` | Dependabot alerts, security updates and `.github/dependabot.yml` (see below) |
 | `--codeql` | CodeQL default setup with the `extended` query suite (see below) |
 | `--actions` | GitHub Actions hardening (see below) |
 | `--immutable-releases` | Lock tag and files of future releases (see below) |
 | `--all` | `--dependabot --codeql --actions --immutable-releases` |
+| `--ci push`, `release` or `auto` | Add a CI workflow to repositories without one (see below) |
+| `--trivy`, `--trivy-weekly` | Add a Trivy vulnerability scan (see below) |
+| `--require-pr` | The default branch only changes through pull requests (see below) |
+| `--protect-tags` | `v*` tags cannot be moved or deleted (see below) |
+| `--pin-actions` | Only actions pinned to a commit SHA may run (see below) |
+| `--strict` | `--require-pr --protect-tags --pin-actions` |
 | `-n`, `--dry-run` | Read the current state and print the writes it would make, without making them |
 | `-V`, `--version` | Show the version |
 | `-h`, `--help` | Show usage |
+
+Menus (`--tui`)
+---------------
+
+The login is checked first; without one, you can log in from there. The main screen has the owner, a
+dropdown with your repositories, a dropdown with the flags, and the text file. Then:
+
+* **Preview** runs the chosen flags as a dry run, **Apply** makes the changes after asking.
+* **Show settings** lists the current settings of the selected repositories.
+* **Browse** shows one repository at a time, with its settings as checkboxes. `Space` marks changes,
+  `Enter` applies them after asking, `←` `→` go to the previous and next repository.
+
+`[x]` is on, `[ ]` is off, `[-]` is not available or not changeable from here, `[?]` could not be read. The
+line below the list says why. In a dropdown, `a` selects all, `/` filters. `Ctrl-C` stops a running job;
+`s` saves its output to a text file. With `--dry-run`, nothing in the menus changes anything.
+
+Browse is the only place where the script turns things off. It works on GitHub's own settings and on the
+files the script made itself. Your own workflows, `dependabot.yml`, tag rulesets and CodeQL workflows are
+shown, never changed. Turning branch protection settings off keeps the other rules.
+
+Text file (`--output`)
+----------------------
+
+* A **directory** gets a new file per run, `harden_github_2026_12_30_070900.txt`.
+* A **file name** is used as it is, except that spaces become underscores and `.txt` is added if it is
+  missing. Existing files are appended to, never overwritten.
+* The directory must exist. New files are readable only by you, because they can name private repositories.
+* Errors go to the file too. With this option they are printed on standard output, in order with the rest.
 
 Baseline (always applied)
 -------------------------
@@ -48,10 +88,10 @@ Baseline (always applied)
 Opt-in features
 ---------------
 
-Opt-in features are **never disabled or rewritten**:
+On the command line, opt-in features are **never disabled or rewritten**:
 
-* If you leave out the flag, the script makes no Dependabot, CodeQL, Actions or immutable-releases API calls, so
-  whatever you have already enabled stays exactly as it is.
+* If you leave out the flag, the script makes no API calls for that feature, so whatever you have already
+  enabled stays exactly as it is.
 * If you pass the flag, any part that is already on is skipped. Only parts that are off get
   turned on.
 
@@ -60,22 +100,22 @@ Opt-in features are **never disabled or rewritten**:
 1. Dependabot alerts (done first, because security updates require alerts).
 2. Dependabot security updates. If GitHub has paused them because nobody reacted to Dependabot's
    pull requests for 90 days, that is reported as a notice; merge or close one of them to resume.
-3. `.github/dependabot.yml` for the `github-actions` ecosystem, committed directly to the default
-   branch. This happens only when **all** of these are true:
+3. `.github/dependabot.yml`, committed directly to the default branch, with an entry for **every ecosystem
+   found in the repository**: npm, bun, deno, pip, uv, conda, Cargo, Go, Bundler, Composer, Maven, Gradle, sbt,
+   NuGet, Swift, Pub, Mix, Elm, Bazel, vcpkg, Nix, Terraform, OpenTofu, Helm, containers, Compose files, dev
+   containers, submodules, pre-commit and GitHub Actions. Each is checked weekly, with minor and patch updates
+   in one pull request, and new versions wait 7 days (security updates do not). This happens only when **all**
+   of these are true:
    * neither `.github/dependabot.yml` nor `.github/dependabot.yaml` exists. An existing file is
      never modified.
-   * the repository has a `.github/workflows` directory, so there is something to update.
-   * the lookups for those files returned a definite 404. Any other error, such as a rate limit,
-     a 5xx error or a permissions problem, stops the step instead of risking a duplicate commit.
+   * the repository has something Dependabot can update.
+   * the lookups gave a definite answer. Any other error, such as a rate limit, a 5xx error or a
+     permissions problem, stops the step instead of risking a duplicate commit.
 
-   The file it commits:
+   `--dry-run` prints the file it would commit.
 
-       version: 2
-       updates:
-         - package-ecosystem: "github-actions"
-           directory: "/"
-           schedule:
-             interval: "weekly"
+**Malware alerts** are a separate Dependabot switch that GitHub's API cannot read or set (as of December
+2026). The script prints the link to the settings page of each repository, where you can turn them on.
 
 ### `--codeql`
 
@@ -104,6 +144,63 @@ Opt-in features are **never disabled or rewritten**:
   fails: it must create a draft, upload, then publish. Releases without files are not affected.
 * A version number can't be reused, even after its release is deleted.
 
+CI workflows
+------------
+
+Not part of `--all`, because they commit files. The actions in them are pinned to a commit SHA, tokens are
+read-only unless a job needs more, and jobs have time limits.
+
+If the default branch only accepts pull requests, the script opens one instead of committing.
+
+### `--ci`
+
+Adds `.github/workflows/ci.yml` to repositories that have no workflows. Repositories with workflows of
+their own are left alone (CodeQL's and the Trivy one below do not count).
+
+| Mode | Runs |
+|---|---|
+| `push` | on every pull request and every push to the default branch |
+| `release` | only when a release is published |
+| `auto` | `release` if there is a `Containerfile` or `Dockerfile` in the top directory, otherwise `push` |
+
+What it does depends on the repository:
+
+* ShellCheck for shell scripts, a syntax check for Python, and lint and tests for Node.js, Rust and Go projects.
+* With a container file: builds the image with Podman and stops on high or critical vulnerabilities that have a
+  fix (Trivy). In `release` mode it then publishes `ghcr.io/OWNER/NAME` with the version and `latest` (not for
+  pre-releases), and a provenance attestation if the repository is public. amd64 only.
+* In `push` mode, on public repositories: stops pull requests that add dependencies with known vulnerabilities.
+
+It is a starting point: adapt it to the project. In Browse you can switch it between the two triggers, which
+writes a new file.
+
+### `--trivy` and `--trivy-weekly`
+
+Add `.github/workflows/trivy.yml`: a [Trivy](https://trivy.dev) scan for fixable high or critical
+vulnerabilities in dependencies, for committed secrets, and for vulnerabilities in the image if there is a
+container file.
+
+* `--trivy` runs it when the repository's CI runs: with releases, or on pull requests and pushes. If a workflow
+  already uses Trivy at that point, nothing is added.
+* `--trivy-weekly` runs it every Monday. For images it scans the published `ghcr.io/OWNER/NAME:latest`, or a
+  fresh build if there is none. If a workflow already runs Trivy on a schedule, nothing is added.
+
+Adding one to the other later only changes the triggers in the file. A scan that finds something fails, and
+GitHub notifies you about failed workflows. GitHub pauses scheduled workflows in public repositories after 60
+days without activity.
+
+Stricter hardening
+------------------
+
+Not part of `--all`, because each of these can block something that works today.
+
+* `--require-pr`: nobody, including you, can push to the default branch directly. No approval is needed, so you
+  can merge your own pull requests. Existing review rules are kept.
+* `--protect-tags`: a ruleset that stops `v*` tags from being moved or deleted. If you already have an active tag
+  ruleset, it is left alone.
+* `--pin-actions`: GitHub refuses to run actions that are not pinned to a full commit SHA. The script reads your
+  workflows first. If one uses an unpinned action, it names it and does not turn this on.
+
 Reliability
 -----------
 
@@ -121,6 +218,7 @@ Reliability
   does not commit it twice.
 * **Isolation:** each repository runs in its own subshell. Unexpected API data or an internal
   error fails only that repository, and the run continues with the next one.
+* **No login:** reported at once, without retries.
 * **Interruption:** Ctrl-C, SIGTERM or SIGHUP stops at once, prints the summary, names the
   repository that was in progress, and exits with code 130. Settings applied before the interruption stay applied, and
   re-running is safe.
@@ -135,13 +233,13 @@ Output and exit codes
 
 Each step prints `✓` (compliant or changed), `→` (dry run: would change), `ℹ` (not applicable), `⚠` (notice: the feature is not
 available for this repository or plan, or needs your attention) or `✗` (failure, followed by the HTTP status and GitHub's
-message).
+message). A repository that was changed, or would be in a dry run, ends with `↳` and its web address.
 
 | Code | Meaning |
 |---|---|
 | 0 | Every repository is compliant, or compliant with notices |
 | 1 | One or more repositories failed (listed in the summary) or were not processed |
-| 2 | Usage error, missing dependency, authentication failure or listing failure |
+| 2 | Usage error, output file that cannot be written, missing dependency, authentication failure or listing failure |
 | 130 | Interrupted |
 
 Plan limits
@@ -154,7 +252,7 @@ show up as notices, not failures, so a scheduled run does not fail on every pass
 Development
 -----------
 
-    tests/run-tests.sh                                   # offline tests, uses tests/fake-gh
+    tests/run-tests.sh                                   # offline tests, uses tests/fake-gh and script(1)
     shellcheck -x harden-github tests/run-tests.sh tests/fake-gh
 
 CI runs both on every pull request and every push to `main`, on Ubuntu 22.04 and 24.04 and in an Ubuntu 26.04 container (Rust
