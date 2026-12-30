@@ -86,6 +86,7 @@ DO_TRIVY=0
 DO_TRIVY_WEEKLY=0
 DRY_RUN=0
 SKIP_FORKS=0
+ASSUME_YES=0
 TUI=0
 OUTPUT=""                        # --output as typed; OUTPUT_FILE is the resolved file
 OWNER=""
@@ -133,6 +134,8 @@ Interface
 
 Other
   --status            only list the current settings of the repositories
+  -y, --yes           do not ask before making changes. Without it, a run from a terminal
+                      shows its plan and asks; cron jobs and services are never asked
   -n, --dry-run       read current state and print the changes without making them
   -V, --version       show the version
   -h, --help          show this help
@@ -177,6 +180,7 @@ while (($#)); do
         --status) DO_STATUS=1 ;;
         --skip-forks) SKIP_FORKS=1 ;;
         -n | --dry-run) DRY_RUN=1 ;;
+        -y | --yes) ASSUME_YES=1 ;;
         --tui) TUI=1 ;;
         -o | --output) need_arg "$1" "${2-}"; OUTPUT=$2; shift ;;
         --output=*) need_arg --output "${1#*=}"; OUTPUT=${1#*=} ;;
@@ -224,6 +228,7 @@ SUMMARY_DONE=0
 CHILD=""                         # process group of the repository (TUI: the job) being processed
 OUTPUT_FILE="" COPY_PID="" OUT_FD="" ERR_FD=""
 TUI_ON=0                         # 1 while the TUI owns the screen
+ASKING=0                         # 1 from the confirmation question until it is answered with yes
 TUI_ERR=""                       # where the TUI's last unhandled error happened
 n_ok=0 n_notice=0 n_fail=0 n_skip=0 n_change=0 n_total=0
 FAILED_REPOS=()
@@ -233,6 +238,11 @@ FAILED_REPOS=()
 summary() {
     ((SUMMARY_DONE)) && return 0
     SUMMARY_DONE=1
+    if ((ASKING)); then              # answered no, or stopped at the question: nothing to sum up
+        ((!INTERRUPTED)) || echo
+        echo "Stopped, nothing was changed."
+        return 0
+    fi
     local pending=$((n_total - n_ok - n_notice - n_fail - n_skip - n_change))
     echo "=========================================="
     ((INTERRUPTED)) && echo "INTERRUPTED while processing: ${CURRENT_REPO:-<none>} (re-running is safe)"
@@ -2536,24 +2546,74 @@ progress() {
     echo "$text"
 }
 
+# plan_steps — fill PLAN with what harden_repo will do for each repository, in the same order.
+PLAN=()
+plan_steps() {
+    local branch="no force pushes or deletion" when=""
+    PLAN=()
+    case $CI_MODE in
+        auto) PLAN+=("add a CI workflow if there is none (container: on release, else: on push)") ;;
+        push) PLAN+=("add a CI workflow if there is none (on pull requests and pushes)") ;;
+        release) PLAN+=("add a CI workflow if there is none (on release)") ;;
+    esac
+    ((!DO_TRIVY)) || when="with the CI"
+    ((!DO_TRIVY_WEEKLY)) || when+="${when:+, }weekly"
+    [[ -z $when ]] || PLAN+=("add a Trivy scan if there is none ($when)")
+    ((!DO_DEPENDABOT)) || PLAN+=("Dependabot: alerts, security updates, dependabot.yml if there is none")
+    ((!DO_REQUIRE_PR)) || branch="pull requests only, $branch"
+    PLAN+=("default branch (admins too): $branch" "secret scanning and push protection" "private vulnerability reporting (public repositories)")
+    ((!DO_CODEQL)) || PLAN+=("CodeQL default setup, unless CodeQL is already running")
+    ((!DO_ACTIONS)) || PLAN+=("Actions: read-only GITHUB_TOKEN, approval for outside fork PRs")
+    ((!DO_IMMUTABLE)) || PLAN+=("immutable releases")
+    ((!DO_PROTECT_TAGS)) || PLAN+=("version tags (v*) cannot be moved or deleted")
+    ((!DO_PIN_ACTIONS)) || PLAN+=("actions must be pinned to a commit SHA, if they all are")
+}
+
+# repo_count N — set REPLY to "1 repository" or "N repositories".
+repo_count() { if (($1 == 1)); then REPLY="1 repository"; else REPLY="$1 repositories"; fi; }
+
+# show_plan — say what this run is going to do, before it does anything.
+show_plan() {
+    local i names
+    repo_count "$n_total"
+    if ((DO_STATUS)); then
+        echo "Plan: list the current settings of $REPLY, one after the other. Nothing is changed."
+    else
+        if ((DRY_RUN)); then
+            echo "Plan (dry run, nothing is changed): go through $REPLY once. Steps for each:"
+        else
+            echo "Plan: go through $REPLY once. Steps for each, leaving alone what is already on:"
+        fi
+        plan_steps
+        for ((i = 0; i < ${#PLAN[@]}; i++)); do echo "  $((i + 1)). ${PLAN[i]}"; done
+    fi
+    printf -v names '%s, ' "${REPOS[@]:0:50}"
+    names=${names%, }
+    ((n_total <= 50)) || names+=" and $((n_total - 50)) more"
+    echo "Repositories: $names"
+}
+
+# confirm_run — ask before a run that makes changes, when someone is there to answer: only with a
+# terminal on stdin, so cron jobs, services and pipes are never held up. Returns 1 for no.
+confirm_run() {
+    ((!DRY_RUN && !DO_STATUS && !ASSUME_YES)) && [[ -t 0 ]] || return 0
+    local answer="" question
+    repo_count "$n_total"
+    question="Apply this plan to $REPLY? [y/N]"
+    if [[ -n $COPY_PID && -t $OUT_FD ]]; then
+        echo "$question"             # through the copy loop, which works by line, to stay behind the plan
+    else
+        { printf '%s ' "$question" >/dev/tty; } 2>/dev/null || printf '%s ' "$question" >&2
+    fi
+    ASKING=1
+    IFS= read -r answer || true
+    [[ ${answer,,} =~ ^[[:space:]]*(y|yes)[[:space:]]*$ ]] || return 1
+    ASKING=0
+}
+
 main() {
     check_login || die "$LOGIN_ERR"
     echo "Authenticated as $LOGIN"
-    local features="baseline"
-    ((DO_DEPENDABOT)) && features+=" +dependabot"
-    ((DO_CODEQL)) && features+=" +codeql"
-    ((DO_ACTIONS)) && features+=" +actions"
-    ((DO_IMMUTABLE)) && features+=" +immutable-releases"
-    [[ -z $CI_MODE ]] || features+=" +ci=$CI_MODE"
-    ((DO_TRIVY)) && features+=" +trivy"
-    ((DO_TRIVY_WEEKLY)) && features+=" +trivy-weekly"
-    ((DO_REQUIRE_PR)) && features+=" +require-pr"
-    ((DO_PROTECT_TAGS)) && features+=" +protect-tags"
-    ((DO_PIN_ACTIONS)) && features+=" +pin-actions"
-    ((DRY_RUN)) && features+=" (dry run)"
-    if ((DO_STATUS)); then features="none, only listing current settings"; fi
-    echo "Features: $features"
-
     if ((${#REPOS[@]} == 0)); then
         list_repos
     fi
@@ -2564,6 +2624,8 @@ main() {
     # De-duplicate while keeping order; GitHub names are case-insensitive.
     mapfile -t REPOS < <(printf '%s\n' "${REPOS[@]}" | awk '!seen[tolower($0)]++')
     n_total=${#REPOS[@]}
+    show_plan
+    confirm_run || return 1
 
     local repo step=harden_repo count=0 start=$SECONDS now
     ((!DO_STATUS)) || step=show_repo
@@ -2975,7 +3037,7 @@ job_draw() {
             "  ↳"*) sgr=4 ;;
             "    [dry-run]"* | "    | "*) sgr=2 ;;
             "--- "*) sgr=1 ;;
-            "["*"] elapsed "*) sgr=$C_INFO ;;
+            "["*"] elapsed "* | "Plan"*) sgr=$C_INFO ;;
         esac
         put " $line" "$sgr"
     done
@@ -3257,7 +3319,7 @@ batch() {
 
 # tui_batch preview|apply|show — run the chosen flags for the selected repositories.
 tui_batch() {
-    local i count
+    local i count names
     selected_repos
     count=${#SELECTED[@]}
     if ((count == 0)); then
@@ -3266,17 +3328,22 @@ tui_batch() {
         return 0
     fi
     case $1 in
-        preview) tui_job "Preview (no changes) for $count repositories" "$count" batch 1 0; return 0 ;;
-        show) tui_job "Current settings of $count repositories" "$count" batch 0 1; return 0 ;;
+        preview) repo_count "$count"; tui_job "Preview (no changes) for $REPLY" "$count" batch 1 0; return 0 ;;
+        show) repo_count "$count"; tui_job "Current settings of $REPLY" "$count" batch 0 1; return 0 ;;
     esac
-    flags_text
-    L_TOP=(" Apply to $count repositories:")
-    for ((i = 0; i < count && i < 8; i++)); do L_TOP+=("   ${SELECTED[i]}"); done
-    ((count <= 8)) || L_TOP+=("   … and $((count - 8)) more")
-    L_TOP+=("" " Always: block force pushes to and deletion of the default branch (also for admins),"
-        "         secret scanning, private vulnerability reporting" " Flags:  $REPLY")
+    printf -v names '%s, ' "${SELECTED[@]:0:8}"
+    names=${names%, }
+    ((count <= 8)) || names+=" and $((count - 8)) more"
+    repo_count "$count"
+    L_TOP=(" Apply to $REPLY:")
+    top_wrap "$names"
+    L_TOP+=("" " Steps for each, leaving alone what is already on:")
+    plan_steps
+    for ((i = 0; i < ${#PLAN[@]}; i++)); do L_TOP+=("   $((i + 1)). ${PLAN[i]}"); done
     tui_choose 0 "Apply" "Cancel"
-    [[ $REPLY != 0 ]] || tui_job "Applying to $count repositories" "$count" batch 0 0
+    [[ $REPLY == 0 ]] || return 0
+    repo_count "$count"
+    tui_job "Applying to $REPLY" "$count" batch 0 0
 }
 
 # change_repo KEY=STATE... — apply_settings for $R, inside tui_job.

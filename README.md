@@ -18,7 +18,7 @@ Quick start
     chmod +x harden-github
     ./harden-github --tui
 
-`--tui` opens the menus and changes nothing until you confirm. The same without menus, one command at a time:
+`--tui` opens the menus. Without menus, every run shows its plan first and asks before it changes anything (`--yes` skips the question, cron jobs are not asked):
 
 | Command | What it does |
 |---|---|

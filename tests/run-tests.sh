@@ -72,7 +72,7 @@ file() {
 }
 
 run() {
-    OUT=$(PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" "$SCRIPT" "$@" 2>&1)
+    OUT=$(PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" "$SCRIPT" "$@" 2>&1 </dev/null)
     RC=$?
 }
 
@@ -714,6 +714,71 @@ check "says how to log in" grep -q "not logged in to GitHub.*gh auth login" <<<"
 check "no retries" test "$(calls_matching .)" -eq 1
 teardown
 
+# --- Plan and confirmation -------------------------------------------------------------------------
+TEST="plan before a run"
+setup
+printf 'o/r\no/b\n' >"$T/repo_list"
+run --dry-run --all --ci auto --trivy --trivy-weekly --strict
+check "says that it is one pass and a dry run" grep -qx "Plan (dry run, nothing is changed): go through 2 repositories once. Steps for each:" <<<"$OUT"
+check "eleven steps" test "$(grep -cE '^  [0-9]+\. ' <<<"$OUT")" -eq 11
+check "names the repositories" grep -qx "Repositories: o/r, o/b" <<<"$OUT"
+check "comes before the first repository" test "$(grep -nE '^Repositories:' <<<"$OUT" | cut -d: -f1)" -lt "$(grep -n '^--- o/r' <<<"$OUT" | cut -d: -f1)"
+run
+check "baseline only: three steps" test "$(grep -cE '^  [0-9]+\. ' <<<"$OUT")" -eq 3
+check "without a terminal: does not ask" test "$(grep -c '\[y/N\]' <<<"$OUT")" -eq 0
+check "without a terminal: runs" grep -q "^--- o/r ---" <<<"$OUT"
+run --status --repo o/r
+check "status has a plan too" grep -q "^Plan: list the current settings of 1 repository" <<<"$OUT"
+teardown
+
+# ask ANSWER ARGS... — run in a terminal and type ANSWER at the prompt. Sets OUT and RC.
+ask() {
+    local answer=$1
+    shift
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    OUT=$( (for _ in $(seq 100); do grep -qF '[y/N]' "$T/typescript" 2>/dev/null && break; command -p sleep 0.1; done
+        printf '%b' "$answer"; command -p sleep 0.3) |
+        PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TERM=xterm ASK_SCRIPT=$SCRIPT ASK_ARGS="$*" \
+            env --default-signal=INT script -qefc 'trap : INT; "$ASK_SCRIPT" $ASK_ARGS; exit $?' "$T/typescript" | tr -d '\r')
+    RC=$(sed -n 's/.*COMMAND_EXIT_CODE="\([0-9]*\)".*/\1/p' "$T/typescript" | tail -n 1)
+}
+
+TEST="confirmation in a terminal"
+setup
+route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
+seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
+route PUT repos/o/r/private-vulnerability-reporting 204 ''
+for answer in '\n' 'n\n' './harden-github --all\n' '\x04'; do
+    ask "$answer"
+    check "asks" grep -qF "Apply this plan to 1 repository? [y/N]" <<<"$OUT"
+    check "stops, exit 1" test "$RC" -eq 1
+    check "says so, without a summary" test "$(grep -c 'nothing was changed' <<<"$OUT") $(grep -c '=====' <<<"$OUT")" = "1 0"
+    check "no repository was even read" test "$(calls_matching 'repos/o/r')" -eq 0
+    rm -f "$T/typescript"
+done
+ask '\x03'
+check "Ctrl-C: exit 130" test "$RC" -eq 130
+check "Ctrl-C: nothing written" test -z "$(writes)"
+check "Ctrl-C: says so, without a summary" test "$(grep -c 'nothing was changed' <<<"$OUT") $(grep -c '=====' <<<"$OUT")" = "1 0"
+rm -f "$T/typescript"
+ask 'Y\n'
+check "yes: runs" test "$(writes)" = "PUT repos/o/r/private-vulnerability-reporting "
+check "yes: exit 0" test "$RC" -eq 0
+rm -f "$T/typescript"
+ask 'yes\n' -o "$T/log"
+check "with --output: asked after the plan" test "$(grep -nF '[y/N]' <<<"$OUT" | cut -d: -f1 | head -n 1)" -gt "$(grep -n '^Repositories:' <<<"$OUT" | cut -d: -f1)"
+check "with --output: runs" grep -q "^--- o/r ---" "$T/log.txt"
+teardown
+setup
+for args in --yes --dry-run --status; do
+    : >"$T/typescript"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    OUT=$(PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TERM=xterm ASK_SCRIPT=$SCRIPT ASK_ARGS=$args \
+        script -qefc '"$ASK_SCRIPT" $ASK_ARGS' "$T/typescript" </dev/null)
+    check "$args: not asked" test "$(grep -cF '[y/N]' <<<"$OUT") $(grep -c '^--- o/r ---' <<<"$OUT")" = "0 1"
+done
+teardown
+
 # --- Progress --------------------------------------------------------------------------------------
 TEST="progress between repositories"
 setup
@@ -1082,14 +1147,14 @@ tui_keys "$SPACE"; check "select" tui_wait "[x] o/r"
 tui_keys "$ENTER"; check "one selected" tui_wait "[ o/r "
 tui_keys "$DOWN" "$ENTER"; check "flags dropdown" tui_wait "[ ] --dependabot"
 tui_keys "$DOWN" "$DOWN" "$DOWN" "$SPACE" "$ENTER"; check "flag chosen" tui_wait "[ --immutable-releases "
-tui_keys "$DOWN" "$DOWN" "$ENTER"; check "preview runs" tui_wait "Preview (no changes) for 1 repositories: done"
+tui_keys "$DOWN" "$DOWN" "$ENTER"; check "preview runs" tui_wait "Preview (no changes) for 1 repository: done"
 check "preview writes nothing" test -z "$(writes)"
 tui_keys "$ENTER"; check "back" tui_wait "Flags"
 seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
 rm -rf "$T/count"
-tui_keys "$DOWN" "$ENTER"; check "asks first" tui_wait "Apply to 1 repositories"
+tui_keys "$DOWN" "$ENTER"; check "asks first" tui_wait "Apply to 1 repository"
 check "nothing written before the answer" test -z "$(writes)"
-tui_keys "$ENTER"; check "apply runs" tui_wait "Applying to 1 repositories: done"
+tui_keys "$ENTER"; check "apply runs" tui_wait "Applying to 1 repository: done"
 check "written" test "$(writes)" = "PUT repos/o/r/private-vulnerability-reporting "
 check "link to the repository" grep -aq "↳ https://github.com/o/r" "$T/screen"
 tui_keys "$ENTER"; tui_wait "Flags" || true
