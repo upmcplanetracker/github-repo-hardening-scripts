@@ -804,6 +804,65 @@ installed() {
 }
 same() { cmp -s "$1" "$2"; }
 
+# notes VERSION TEXT — CHANGELOG.md of that release.
+notes() {
+    route GET "$PROJECT/contents/CHANGELOG.md?ref=v$1" 200 "$(jq -nc --arg t "$2" \
+        '{content: ($t | @base64 | [scan(".{1,60}")] | join("\n"))}')"
+}
+CHANGES="# Changelog
+
+Text before the first version.
+
+## 99.1.0
+
+- Not released yet
+
+## 99.0.0
+
+An introduction.
+
+- **Newest thing** with \`code\`
+$(printf -- '- point %d\n' 1 2 3 4 5 6 7 8 9)
+- Escape \u001b[31mred
+
+## 98.0.0
+
+* Middle thing
+
+## $("$REAL_SCRIPT" --version | cut -d ' ' -f 2)
+
+- Known already
+
+## 1.1.x
+
+- Old"
+
+TEST="--update says what is new"
+installed; release 99.0.0
+CHANGES=${CHANGES//\\u001b/$'\e'}
+notes 99.0.0 "$CHANGES"
+run --update --dry-run
+check "exit 0" test "$RC" -eq 0
+check "versions in between, newest first" test "$(grep -E '^[0-9.]+:$' <<<"$OUT" | tr '\n' ' ')" = "99.0.0: 98.0.0: "
+check "plain text" grep -qxF "  • Newest thing with code" <<<"$OUT"
+check "other bullet" grep -qxF "  • Middle thing" <<<"$OUT"
+check "not what is known, old or unreleased" test "$(grep -cE 'Known already|Old|Not released' <<<"$OUT")" -eq 0
+check "no escape sequences from the file" test "$(grep -c $'\e\[31m' <<<"$OUT")" -eq 0
+check "address too" grep -q "^What is new: https://github.com/.*/releases/tag/v99.0.0$" <<<"$OUT"
+for answer in '{"content":null}' '{"content":"%%%"}' '[]' '{"content":""}'; do
+    route GET "$PROJECT/contents/CHANGELOG.md?ref=v99.0.0" 200 "$answer"
+    run --update --dry-run
+    check "unreadable changelog is no problem: $answer" test "$RC $(grep -c '•' <<<"$OUT")" = "0 0"
+done
+route GET "$PROJECT/contents/CHANGELOG.md?ref=v99.0.0" 404 '{"message":"Not Found"}'
+run --update
+check "none: still updates" same "$SCRIPT" "$T/release"
+SCRIPT=$REAL_SCRIPT
+teardown
+
+TEST="CHANGELOG.md starts with this version"
+check "newest entry" test "$(sed -n 's/^## //p' "$ROOT/CHANGELOG.md" | head -n 1)" = "$("$REAL_SCRIPT" --version | cut -d ' ' -f 2)"
+
 TEST="--update installs the newest release"
 installed; release 99.10.0
 ln -s "$SCRIPT" "$T/link"
@@ -1507,6 +1566,91 @@ run --protect-tags
 check "not on this plan: notice" grep -Eq "Compliant with notices: +1" <<<"$OUT"
 teardown
 
+# --- Branches protected by rulesets ------------------------------------------------------------------
+# ruleset ID NAME BYPASS_JSON TYPE... — an active ruleset for the default branch. BYPASS_JSON "" = GitHub does not say.
+RULE_LIST='[]'
+ruleset() {
+    local id=$1 name=$2 bypass=$3
+    shift 3
+    RULE_LIST=$(jq -c --argjson id "$id" '. + [ $ARGS.positional[] | {type: ., ruleset_id: $id, ruleset_source_type: "Repository"} ]' \
+        --args "$@" <<<"$RULE_LIST")
+    route GET 'repos/o/r/rules/branches/main?per_page=100' 200 "$RULE_LIST"
+    route GET "repos/o/r/rulesets/$id" 200 "$(jq -nc --arg n "$name" --argjson id "$id" --argjson b "${bypass:-null}" \
+        '{id: $id, name: $n, enforcement: "active"} + (if $b == null then {} else {bypass_actors: $b} end)')"
+}
+ruled_setup() {
+    setup
+    RULE_LIST='[]'
+    route GET repos/o/r/branches/main/protection 404 '{"message":"Branch not protected"}'
+}
+ROLE='[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"always"}]'
+
+TEST="rulesets: count as branch protection"
+ruled_setup; ruleset 11 "main rules" '[]' deletion non_fast_forward required_linear_history
+run
+check "exit 0" test "$RC" -eq 0
+check "nothing added" test -z "$(writes)"
+check "says which" grep -qF "'main' already protected by ruleset 'main rules', for admins too" <<<"$OUT"
+run --require-pr
+check "no pull request rule: classic protection" test "$(calls_matching '^PUT repos/o/r/branches/main/protection')" -ge 1
+check "and why" grep -qF "ruleset 'main rules' covers only a part of this" <<<"$OUT"
+run --status
+check "status: force pushes" grep -Eq "^  \[x\] Block force pushes .* ruleset 'main rules'$" <<<"$OUT"
+check "status: deletion" grep -Eq "^  \[x\] Block deletion .* ruleset 'main rules'$" <<<"$OUT"
+check "status: admins" grep -Eq "^  \[x\] Branch protection also applies to admins +nobody can bypass ruleset 'main rules'$" <<<"$OUT"
+check "status: pull requests off" grep -Eq "^  \[ \] Default branch only changes by pull request$" <<<"$OUT"
+teardown
+
+TEST="rulesets: together, and with --require-pr"
+ruled_setup; ruleset 11 "a" '[]' deletion; ruleset 12 "b" '[]' non_fast_forward pull_request
+run --require-pr
+check "nothing added" test -z "$(writes)"
+check "names both" grep -qF "by ruleset 'a', 'b', for admins too" <<<"$OUT"
+teardown
+
+TEST="rulesets: one that can be bypassed is not enough"
+for bypass in "$ROLE" ""; do
+    ruled_setup; ruleset 11 "loose" "$bypass" deletion non_fast_forward pull_request
+    run --status
+    check "status: off, and why" grep -Eq "^  \[ \] Block force pushes .* only in ruleset 'loose', which some may bypass$" <<<"$OUT"
+    check "status: admins off" grep -Eq "^  \[ \] Branch protection also applies to admins$" <<<"$OUT"
+    run
+    check "classic protection is added" test "$(calls_matching '^PUT repos/o/r/branches/main/protection')" -ge 1
+    # a second one without a way around it wins, in either order
+    ruleset 9 "strict" '[]' deletion non_fast_forward; ruleset 12 "strict too" '[]' deletion
+    : >"$T/calls"; run
+    check "a strict one wins" test -z "$(writes)"
+    check "names the strict one" grep -qF "by ruleset 'strict', for admins too" <<<"$OUT"
+    teardown
+done
+
+TEST="rulesets: unclear or missing answers"
+ruled_setup
+route GET 'repos/o/r/rules/branches/main?per_page=100' 500 '{"message":"Server Error"}'
+run --status
+check "status: unknown, not off" grep -Eq "^  \[\?\] Block force pushes .* read rulesets: " <<<"$OUT"
+check "status: exit 1" test "$RC" -eq 1
+run
+check "run: protected the classic way" test "$(calls_matching '^PUT repos/o/r/branches/main/protection')" -ge 1
+for answer in '{"message":"x"}' '[{"ruleset_id":3}]' 'null'; do
+    route GET 'repos/o/r/rules/branches/main?per_page=100' 200 "$answer"
+    run --status
+    check "status: unexpected data: $answer" grep -Eq "^  \[\?\] Block deletion .* unexpected ruleset data" <<<"$OUT"
+done
+route GET 'repos/o/r/rules/branches/main?per_page=100' 404 '{"message":"Not Found"}'
+run --status
+check "server without rulesets: off" grep -Eq "^  \[ \] Block force pushes to the default branch$" <<<"$OUT"
+teardown
+
+TEST="rulesets: not asked when classic protection is enough"
+setup; run
+check "no such call" test "$(calls_matching 'rules/branches')" -eq 0
+route GET repos/o/r/branches/main/protection 200 '{"enforce_admins":{"enabled":false},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}'
+RULE_LIST='[]'; ruleset 11 "strict" '[]' deletion non_fast_forward
+run --status
+check "classic protection without admins stays off" grep -Eq "^  \[ \] Branch protection also applies to admins$" <<<"$OUT"
+teardown
+
 # --- Status ----------------------------------------------------------------------------------------
 TEST="--status"
 setup
@@ -1657,6 +1801,18 @@ tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
 NO_COLOR=1 tui_start
 check "NO_COLOR: says it" tui_wait "✓ Newest version (99.0.0)"
 check "NO_COLOR: no colours" test "$(grep -acE $'\e\\[[0-9;]*(3|4|9)[0-7]m' "$T/screen")" -eq 0
+tui_keys q; tui_wait "exit=0"; tui_stop
+SCRIPT=$REAL_SCRIPT
+teardown
+
+TEST="TUI: says what is new"
+installed; release 99.0.0
+notes 99.0.0 "$CHANGES"
+tui_start --repo o/r
+check "after the restart" tui_wait "• Newest thing"
+check "address too" tui_wait "/releases/tag/v99.0.0"
+check "at most eight lines, then dots" tui_wait "   …"
+check "menu still there" tui_wait "Browse"
 tui_keys q; tui_wait "exit=0"; tui_stop
 SCRIPT=$REAL_SCRIPT
 teardown

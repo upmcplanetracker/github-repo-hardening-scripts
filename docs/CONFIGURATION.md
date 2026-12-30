@@ -125,6 +125,7 @@ Runs without the menus, such as cron jobs, never check and never update.
 
 *Update* in the menus, or `./harden-github --update`, installs the newest **release** of this project (not
 what is on `main`). The menus ask first and start the new version afterwards. `--update --dry-run` only looks.
+Both list what is new since your version, from [CHANGELOG.md](../CHANGELOG.md).
 
 * The download must match GitHub's checksum, be valid bash and carry the release's version number. Otherwise
   nothing is changed.
@@ -164,6 +165,11 @@ Baseline (always applied)
    If only `enforce_admins` is missing, it uses that setting's own endpoint and resends nothing else.
    Otherwise it prints the existing rules, writes, and reads the rules back afterwards. If any other rule changed, the repository is
    reported as failed and the rules before and after are printed.
+
+   **Rulesets** (Settings → Rules) count too, those of an organization as well. If they already block
+   force pushes and deletion for everyone, no branch protection is added; `--require-pr` works the same
+   way. One that somebody can bypass, or that is turned off, is not enough: the classic protection is
+   then added to it. The script never changes a ruleset of yours.
 2. **Secret scanning**: `secret_scanning`, then `secret_scanning_push_protection`. Each one is enabled
    in its own request, and the response is checked to confirm it took effect.
    `secret_scanning_validity_checks` and `secret_scanning_non_provider_patterns` are also tried. If
