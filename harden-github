@@ -54,7 +54,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.9.1"
+readonly VERSION="1.10.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
@@ -921,6 +921,52 @@ write_protection() {
     applied "$desc"
 }
 
+# fetch_branch_rules — what active rulesets, of the repository or its organization, already do for the
+# default branch. Sets RULES to {TYPE: {name, bypass}} for the three rule types that this script
+# cares about: deletion, non_fast_forward (force pushes) and pull_request. bypass is true when
+# someone can get around it, or GitHub does not say; a ruleset nobody can bypass wins. Rulesets that
+# are off or only being evaluated do not count: GitHub leaves them out here. Returns 1 with
+# RULES_ERR set when that is unknown.
+RULES='{}' RULES_ERR=""
+fetch_branch_rules() {
+    local list ids id
+    RULES='{}' RULES_ERR=""
+    if ! api GET "repos/$R/rules/branches/$R_BRANCH_ENC?per_page=100"; then
+        # 404: a GitHub Enterprise Server without rulesets.
+        if [[ $API_STATUS == 404 ]] || plan_limited; then return 0; fi
+        RULES_ERR="read rulesets: $(api_err)"
+        return 1
+    fi
+    list=$API_BODY
+    if ! ids=$(jq -r 'if type == "array" and all(.[]; .type | type == "string")
+            then [ .[] | select(.type | IN("deletion", "non_fast_forward", "pull_request")) | .ruleset_id | numbers ]
+                 | unique[] else error("shape") end' <<<"$list" 2>/dev/null); then
+        RULES_ERR="unexpected ruleset data from API"
+        return 1
+    fi
+    for id in $ids; do
+        api GET "repos/$R/rulesets/$id" || API_BODY='{}'
+        RULES=$(jq -c --argjson old "$RULES" --argjson id "$id" --slurpfile list <(echo "$list") '
+            { name: (.name? // "#\($id)"), bypass: ((.bypass_actors? | type == "array" and length == 0) | not) } as $set
+            | reduce ($list[0][] | select(.ruleset_id == $id) | .type
+                      | select(IN("deletion", "non_fast_forward", "pull_request"))) as $type
+                ($old; if .[$type] == null or .[$type].bypass then .[$type] = $set else . end)' <<<"$API_BODY") ||
+            { RULES='{}' RULES_ERR="unexpected ruleset data from API"; return 1; }
+    done
+}
+
+# ruled TYPE... — true when rulesets that nobody can bypass cover all of these rule types.
+ruled() {
+    jq -e '. as $rules | $ARGS.positional | all(.[]; $rules[.] != null and $rules[.].bypass == false)' \
+        --args "$@" <<<"$RULES" >/dev/null
+}
+
+# ruled_by TYPE... — set REPLY to the names of the rulesets for these rule types.
+ruled_by() {
+    REPLY=$(jq -r '. as $rules | [ $ARGS.positional[] | $rules[.].name // empty ] | unique | map("\u0027\(.)\u0027") | join(", ")' \
+        --args "$@" <<<"$RULES")
+}
+
 # protection_path — API path of the default branch's protection.
 protection_path() { echo "repos/$R/branches/$R_BRANCH_ENC/protection"; }
 
@@ -950,6 +996,19 @@ harden_branch_protection() {
     if jq -e "$want" <<<"$PROTECTION" >/dev/null; then
         ok "branch protection on '$R_BRANCH' already compliant"
         return 0
+    fi
+    # Rulesets do the same in a newer way. Where they already cover it, nothing is added.
+    local -a needed=(deletion non_fast_forward)
+    ((!DO_REQUIRE_PR)) || needed+=(pull_request)
+    if ! fetch_branch_rules; then
+        info "$RULES_ERR; setting classic branch protection"
+    elif ruled "${needed[@]}"; then
+        ruled_by "${needed[@]}"
+        ok "'$R_BRANCH' already protected by ruleset $REPLY, for admins too; no branch protection added"
+        return 0
+    else
+        ruled_by "${needed[@]}"
+        [[ -z $REPLY ]] || info "ruleset $REPLY covers only a part of this, or some may bypass it; classic branch protection is added to it"
     fi
     write_protection "$path" true false false "$pr" "$desc"
 }
@@ -2223,7 +2282,7 @@ emit() {
 }
 
 status_protection() {
-    local key rc=0 path
+    local key rc=0 path type looked=0
     path=$(protection_path)
     if ((!R_HAS_BRANCH)); then
         rc=2 PROTECTION_ERR="no commits yet"
@@ -2243,7 +2302,29 @@ status_protection() {
             bp_admins) path='.enforce_admins.enabled == true' ;;
             require_pr) path='.required_pull_request_reviews != null' ;;
         esac
-        if jq -e "$path" <<<"$PROTECTION" >/dev/null; then emit "$key" on; else emit "$key" off; fi
+        if jq -e "$path" <<<"$PROTECTION" >/dev/null; then emit "$key" on; continue; fi
+        # Not on in the classic branch protection, but maybe in a ruleset.
+        ((looked)) || { looked=1; fetch_branch_rules || true; }
+        [[ -z $RULES_ERR ]] || { emit "$key" err "$RULES_ERR"; continue; }
+        case $key in
+            bp_force) type=non_fast_forward ;;
+            bp_delete) type=deletion ;;
+            require_pr) type=pull_request ;;
+            bp_admins)
+                # A classic protection that spares admins stays off here, whatever the rulesets do.
+                if [[ $PROTECTION == '{}' ]] && ruled deletion non_fast_forward; then
+                    ruled_by deletion non_fast_forward
+                    emit "$key" fixed "nobody can bypass ruleset $REPLY"
+                else
+                    emit "$key" off
+                fi
+                continue
+                ;;
+        esac
+        ruled_by "$type"
+        if ruled "$type"; then emit "$key" fixed "ruleset $REPLY"
+        elif [[ -n $REPLY ]]; then emit "$key" off "only in ruleset $REPLY, which some may bypass"
+        else emit "$key" off; fi
     done
 }
 
@@ -2967,6 +3048,27 @@ fetch_release() {
     fi
 }
 
+# release_notes FROM TO — set NOTES to the lines of CHANGELOG.md of release TO that are about versions
+# after FROM, headings as "1.10.0:". Empty when there are none or they cannot be read: the caller
+# shows the address of the release as well. Escape sequences in the text must not reach the terminal.
+NOTES=()
+release_notes() {
+    local line version="" text
+    NOTES=()
+    GH_HOST=github.com api GET "repos/$PROJECT/contents/CHANGELOG.md?ref=v$2" 2>/dev/null || return 0
+    text=$(jq -r '.content | strings | gsub("\n"; "") | @base64d' <<<"$API_BODY" 2>/dev/null) || return 0
+    while IFS= read -r line; do
+        line=${line//[[:cntrl:]]/}
+        if [[ $line =~ ^'## '([0-9]{1,6}(\.[0-9]{1,6}){2})([^0-9.]|$) ]]; then
+            version=${BASH_REMATCH[1]}
+            if ! newer "$version" "$1" || newer "$version" "$2"; then version=""; else NOTES+=("$version:"); fi
+        elif [[ -n $version && $line == [-*]' '* ]]; then
+            line=${line//\`/}
+            NOTES+=("  • ${line:2}")
+        fi
+    done <<<"$text"
+}
+
 # Replaces file $2 with the content of $1. The new file gets the owner and permissions of the old one
 # (cp -p first), the old version stays as $2.bak, and the swap is a rename, so there is a working
 # script at every moment. A program of its own, because this is all that may have to run as root.
@@ -3011,6 +3113,8 @@ run_update() {
     version_text
     echo "$REPLY"
     newer "$NEW_VERSION" "$VERSION" || return 0
+    release_notes "$VERSION" "$NEW_VERSION"
+    ((${#NOTES[@]} == 0)) || printf '%s\n' "" "${NOTES[@]//\*\*/}" ""
     echo "What is new: $PROJECT_URL/releases/tag/v$NEW_VERSION"
     ((!DRY_RUN)) || return 0
     find_self || die "$UPDATE_ERR"
@@ -4195,7 +4299,14 @@ tui_update() {
         tui_choose 0 "OK"
         return 0
     fi
-    L_TOP+=(" What is new:" " $PROJECT_URL/releases" "")
+    release_notes "$VERSION" "$NEW_VERSION" 2>/dev/null
+    L_TOP+=(" What is new:")
+    local line
+    for line in "${NOTES[@]//\*\*/}"; do
+        if ((${#L_TOP[@]} >= 10)); then L_TOP+=("   …"); break; fi
+        top_wrap "$line"
+    done
+    L_TOP+=(" $PROJECT_URL/releases" "")
     if ((DRY_RUN)); then UPDATE_ERR="this is a dry run"; fi
     if [[ -n $UPDATE_ERR ]] || ! find_self; then
         top_wrap "It cannot be installed from here: $UPDATE_ERR."
@@ -4239,6 +4350,19 @@ tui_restart() {
     HARDEN_GITHUB_UPDATED_FROM=$VERSION exec "$BASH" "$SELF" "${ORIG_ARGS[@]}"
 }
 
+# news_from FROM — fill NEWS: updated from version FROM, and the beginning of what is new.
+news_from() {
+    local API_TIMEOUT=5 API_TRIES=1 line
+    local -a L_TOP=()
+    release_notes "$1" "$VERSION"
+    for line in "${NOTES[@]//\*\*/}"; do
+        # The menu below has to stay on the screen.
+        if ((${#L_TOP[@]} >= 8)); then L_TOP+=("   …"); break; fi
+        top_wrap "$line"
+    done
+    NEWS=(" ✓ Updated from version $1 to $VERSION. What is new:" "${L_TOP[@]}" "   $PROJECT_URL/releases/tag/v$VERSION" "")
+}
+
 # tui_start_check — look for a newer release when the menus start, install it and start it. Says so in
 # NEWS after the restart, or in NOTICE how things are. One short try: no network is no reason to wait.
 # Does not install by itself in a dry run, in a git checkout, or where sudo would ask for a password.
@@ -4247,7 +4371,7 @@ tui_start_check() {
     if [[ -n $from ]]; then              # just restarted: this is the newest one, do not look again
         UPDATED_FROM=""
         NOTICE="✓ Updated to $VERSION" C_NOTICE=$C_GOOD
-        NEWS=(" ✓ Updated from version $from to $VERSION. What is new:" "   $PROJECT_URL/releases/tag/v$VERSION" "")
+        news_from "$from"
         return 0
     fi
     ((AUTO_UPDATE)) || return 0
