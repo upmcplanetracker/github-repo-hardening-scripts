@@ -235,6 +235,11 @@ Each step prints `✓` (compliant or changed), `→` (dry run: would change), `�
 available for this repository or plan, or needs your attention) or `✗` (failure, followed by the HTTP status and GitHub's
 message). A repository that was changed, or would be in a dry run, ends with `↳` and its web address.
 
+With more than one repository, a progress line follows each of them. The estimate is the average time per
+repository so far, times the number that are left:
+
+    [1/28] elapsed 14s, est. time left 6m 18s, est. finish 10:44 AM
+
 | Code | Meaning |
 |---|---|
 | 0 | Every repository is compliant, or compliant with notices |

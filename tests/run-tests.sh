@@ -714,6 +714,27 @@ check "says how to log in" grep -q "not logged in to GitHub.*gh auth login" <<<"
 check "no retries" test "$(calls_matching .)" -eq 1
 teardown
 
+# --- Progress --------------------------------------------------------------------------------------
+TEST="progress between repositories"
+setup
+run
+check "none for a single repository" test "$(grep -c ' elapsed ' <<<"$OUT")" -eq 0
+printf 'o/r\no/b\no/c\n' >"$T/repo_list"
+run
+check "one line per repository, also after a failed one" test "$(grep -c '^\[[123]/3\] elapsed ' <<<"$OUT")" -eq 3
+check "estimate between repositories" test "$(grep -B1 '^--- o/b ---' <<<"$OUT" | head -n 1 |
+    grep -cE '^\[1/3\] elapsed [0-9]+s, est\. time left [0-9]+s, est\. finish [0-9]{1,2}:[0-9]{2} [AP]M$')" -eq 1
+check "no estimate after the last one" grep -Eq '^\[3/3\] elapsed [0-9]+s$' <<<"$OUT"
+teardown
+
+# The estimate itself, with fixed numbers. 1798644600 is 2026-12-30 15:30:00 UTC.
+eval "$(sed -n '/^duration() {/,/^}/p; /^progress() {/,/^}/p' "$SCRIPT")"
+OUT=$(export TZ=UTC; progress 1 28 14 1798644600; progress 7 28 100 1798644600; progress 1 300 25 1798644600; progress 28 28 363 1798644600)
+check "calculation" test "$OUT" = "[1/28] elapsed 14s, est. time left 6m 18s, est. finish 3:36 PM
+[7/28] elapsed 1m 40s, est. time left 5m 0s, est. finish 3:35 PM
+[1/300] elapsed 25s, est. time left 2h 4m, est. finish 5:34 PM
+[28/28] elapsed 6m 3s"
+
 # --- Text file -------------------------------------------------------------------------------------
 TEST="--output"
 setup; mkdir "$T/out dir"
@@ -1061,7 +1082,7 @@ tui_keys "$SPACE"; check "select" tui_wait "[x] o/r"
 tui_keys "$ENTER"; check "one selected" tui_wait "[ o/r "
 tui_keys "$DOWN" "$ENTER"; check "flags dropdown" tui_wait "[ ] --dependabot"
 tui_keys "$DOWN" "$DOWN" "$DOWN" "$SPACE" "$ENTER"; check "flag chosen" tui_wait "[ --immutable-releases "
-tui_keys "$DOWN" "$DOWN" "$ENTER"; check "preview runs" tui_wait "Preview for 1 repositories (nothing is changed): done"
+tui_keys "$DOWN" "$DOWN" "$ENTER"; check "preview runs" tui_wait "Preview (no changes) for 1 repositories: done"
 check "preview writes nothing" test -z "$(writes)"
 tui_keys "$ENTER"; check "back" tui_wait "Flags"
 seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
@@ -1118,9 +1139,11 @@ teardown
 TEST="TUI: Ctrl-C stops a job, not the TUI"
 setup
 echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"
-tui_start --repo o/r
-tui_wait "[ o/r "
+printf 'o/a\no/r\n' >"$T/repo_list"
+tui_start --repo o/a --repo o/r
+tui_wait "[ all 2 repositories "
 tui_keys "$DOWN" "$DOWN" "$DOWN" "$ENTER"; tui_wait "secret_scanning_non_provider_patterns already"
+check "title shows position and estimate" grep -aqE 'Preview \(no changes\) for 2 repositories: 2/2, [0-9]+s left, finish [0-9]+:[0-9]+ [AP]M' "$T/screen"
 tui_keys '\x03'; check "job stopped with its summary" tui_wait "INTERRUPTED while processing: o/r"
 check "TUI still there" tui_wait ": stopped"
 tui_keys "$ENTER"; check "back to the main screen" tui_wait "Browse"

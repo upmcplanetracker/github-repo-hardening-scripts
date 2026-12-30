@@ -16,11 +16,18 @@ Quick start
     gh auth login --scopes repo,security_events,workflow
     curl -fsSLo harden-github https://raw.githubusercontent.com/upmcplanetracker/github-repo-hardening-scripts/main/harden-github
     chmod +x harden-github
-    ./harden-github --tui                # menus
-    ./harden-github --status             # list the current settings
-    ./harden-github --dry-run            # show what would change
-    ./harden-github                      # baseline only
-    ./harden-github --dependabot --codeql --output ~/logs/
+    ./harden-github --tui
+
+`--tui` opens the menus and changes nothing until you confirm. The same without menus, one command at a time:
+
+| Command | What it does |
+|---|---|
+| `./harden-github --status` | lists the current settings, changes nothing |
+| `./harden-github --dry-run` | shows what would change, changes nothing |
+| `./harden-github` | **applies** the baseline to **all** your repositories |
+| `./harden-github --dependabot --codeql` | **applies** the baseline, Dependabot and CodeQL to all of them |
+
+Add `--repo OWNER/NAME` to work on one repository, and `--output ~/logs/` to keep the output in a text file.
 
 Dependabot and CodeQL
 ---------------------

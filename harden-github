@@ -45,7 +45,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.3.0"
+readonly VERSION="1.4.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly API_VERSION="2022-11-28"
 readonly MAX_ATTEMPTS=4          # tries per API call (1 + 3 retries)
@@ -2509,6 +2509,33 @@ process_repo() {
     esac
 }
 
+# duration SECONDS — set REPLY to a short form: 45s, 6m 18s, 1h 2m.
+duration() {
+    if (($1 < 60)); then
+        REPLY="$1s"
+    elif (($1 < 3600)); then
+        REPLY="$(($1 / 60))m $(($1 % 60))s"
+    else
+        REPLY="$(($1 / 3600))h $(($1 % 3600 / 60))m"
+    fi
+}
+
+# progress DONE TOTAL ELAPSED NOW — print how far the run is, after DONE repositories in ELAPSED seconds.
+# The estimate assumes that the rest take as long as those did on average; NOW is the time since the
+# epoch. The TUI takes the estimate for its title from this line.
+progress() {
+    local text="[$1/$2] elapsed" left finish
+    duration "$3"
+    text+=" $REPLY"
+    if (($1 < $2)); then
+        left=$((($3 * ($2 - $1) + $1 - 1) / $1))      # rounded up
+        duration "$left"
+        printf -v finish '%(%I:%M %p)T' "$(($4 + left))"
+        text+=", est. time left $REPLY, est. finish ${finish#0}"
+    fi
+    echo "$text"
+}
+
 main() {
     check_login || die "$LOGIN_ERR"
     echo "Authenticated as $LOGIN"
@@ -2538,10 +2565,13 @@ main() {
     mapfile -t REPOS < <(printf '%s\n' "${REPOS[@]}" | awk '!seen[tolower($0)]++')
     n_total=${#REPOS[@]}
 
-    local repo step=harden_repo
+    local repo step=harden_repo count=0 start=$SECONDS now
     ((!DO_STATUS)) || step=show_repo
     for repo in "${REPOS[@]}"; do
         process_repo "$repo" "$step" || break
+        count=$((count + 1))
+        printf -v now '%(%s)T' -1
+        ((n_total == 1)) || progress "$count" "$n_total" "$((SECONDS - start))" "$now"
     done
     CURRENT_REPO=""
     ((n_fail == 0 && !LIST_TRUNCATED)) || return 1
@@ -2945,6 +2975,7 @@ job_draw() {
             "  ↳"*) sgr=4 ;;
             "    [dry-run]"* | "    | "*) sgr=2 ;;
             "--- "*) sgr=1 ;;
+            "["*"] elapsed "*) sgr=$C_INFO ;;
         esac
         put " $line" "$sgr"
     done
@@ -2955,7 +2986,7 @@ job_draw() {
 # file). It gets a subshell with its own process group, temporary directory and signal handling, just
 # like a run from the command line; TOTAL is the number of repositories, for the progress display.
 tui_job() {
-    local title=$1 total=$2 log="$TMP_DIR/job.log" rc="" top=0 follow=1 room state line draw=1 help done_count
+    local title=$1 total=$2 log="$TMP_DIR/job.log" rc="" top=0 follow=1 room state line draw=1 help current eta
     shift 2
     : >"$log"
     JOB_LINES=() JOB_VIEW=() JOB_PART=""
@@ -2994,10 +3025,14 @@ tui_job() {
         ((top <= ${#JOB_VIEW[@]} - room)) || top=$((${#JOB_VIEW[@]} - room))
         ((top >= 0)) || top=0
         if ((draw)); then
-            done_count=0
-            for line in "${JOB_LINES[@]}"; do [[ $line != "--- "* ]] || done_count=$((done_count + 1)); done
+            current=0 eta=""
+            for line in "${JOB_LINES[@]}"; do
+                [[ $line != "--- "* ]] || current=$((current + 1))
+                [[ ! $line =~ ^\[.*\ time\ left\ (.*),\ est\.\ (finish\ .*)$ ]] ||
+                    eta=", ${BASH_REMATCH[1]} left, ${BASH_REMATCH[2]}"
+            done
             case $rc in
-                "") state="running, $done_count of $total" ;;
+                "") state="$current/$total$eta" ;;
                 0) state="done" ;;
                 130) state="stopped" ;;
                 *) state="finished with failures" ;;
@@ -3231,7 +3266,7 @@ tui_batch() {
         return 0
     fi
     case $1 in
-        preview) tui_job "Preview for $count repositories (nothing is changed)" "$count" batch 1 0; return 0 ;;
+        preview) tui_job "Preview (no changes) for $count repositories" "$count" batch 1 0; return 0 ;;
         show) tui_job "Current settings of $count repositories" "$count" batch 0 1; return 0 ;;
     esac
     flags_text
