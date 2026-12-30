@@ -626,7 +626,7 @@ teardown
 TEST="hung API call is killed and retried"
 if timeout --foreground -k 1 5 true 2>/dev/null; then
     setup
-    sed 's/^readonly API_TIMEOUT=60 /readonly API_TIMEOUT=1 /' "$SCRIPT" >"$T/harden-fast"
+    sed 's/^API_TIMEOUT=60 /API_TIMEOUT=1 /' "$SCRIPT" >"$T/harden-fast"
     chmod +x "$T/harden-fast"
     echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"
     OUT=$(PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" "$T/harden-fast" 2>&1); RC=$?
@@ -1530,7 +1530,7 @@ tui_start() {
 tui_wait() {
     local i
     for ((i = 0; i < 100; i++)); do
-        if grep -aqF -- "$1" < <(tail -c "+$((SEEN + 1))" "$T/screen"); then return 0; fi
+        if grep -aqF -- "$1" < <(tail -c "+$((SEEN + 1))" "$T/screen" | sed 's/\x1b\[[0-9;]*m//g'); then return 0; fi
         command -p sleep 0.1
     done
     OUT="waited for: $1"$'\n'$(tail -c "+$((SEEN + 1))" "$T/screen" | sed 's/\x1b\[[0-9;?]*[A-Za-z]/ /g' | tail -c 1500)
@@ -1561,7 +1561,7 @@ route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
 route PUT repos/o/r/private-vulnerability-reporting 204 ''
 tui_start -o "$T"
 check "starts" tui_wait "none selected"
-top=$(grep -aoP -m1 '\e\[1;1H\e\[K\e\[7m\K[^\e]+' "$T/screen" | head -n 1)
+top=$(grep -aoP -m1 '\e\[1;1H\e\[K\e\[[0-9;]+m\K[^\e]+' "$T/screen" | head -n 1)
 check "project address ends at the right edge of the first line" \
     test "${#top}:${top##* }" = "100:https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 check "login shown" grep -aq "Logged in to github.com as tester" "$T/screen"
@@ -1614,9 +1614,54 @@ tui_keys '\x03'; check "Ctrl-C quits" tui_wait "exit=130"
 tui_stop
 teardown
 
-TEST="TUI: update"
+TEST="TUI: updates itself at the start"
 installed; release 99.0.0
 tui_start --repo o/r
+check "installs and starts the new version, says so" tui_wait "Updated from version $("$REAL_SCRIPT" --version | cut -d ' ' -f 2) to 99.0.0"
+check "in the corner too" tui_wait "✓ Updated to 99.0.0"
+check "same arguments" tui_wait "[ o/r "
+check "installed, old one kept" test "$(cksum <"$SCRIPT") $(cksum <"$SCRIPT.bak")" = "$(cksum <"$T/release") $(cksum <"$REAL_SCRIPT")"
+check "looked once, not again after the restart" test "$(calls_matching 'releases/latest')" -eq 1
+tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
+tui_start
+check "next start: newest version" tui_wait "✓ Newest version (99.0.0)"
+check "colours" grep -aqF $'\e[32m✓ Newest version' "$T/screen"
+tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
+NO_COLOR=1 tui_start
+check "NO_COLOR: says it" tui_wait "✓ Newest version (99.0.0)"
+check "NO_COLOR: no colours" test "$(grep -acE $'\e\\[[0-9;]*(3|4|9)[0-7]m' "$T/screen")" -eq 0
+tui_keys q; tui_wait "exit=0"; tui_stop
+SCRIPT=$REAL_SCRIPT
+teardown
+
+TEST="TUI: does not update by itself"
+installed; release 99.0.0
+tui_start --dry-run
+check "dry run: only says it" tui_wait "Version 99.0.0 is available"
+tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
+: >"$T/calls"
+tui_start --no-update-check
+tui_wait "none selected"
+check "--no-update-check: does not look" test "$(calls_matching 'releases/latest')" -eq 0
+tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
+release 99.0.0 '.sha = "0123456789012345678901234567890123456789"'
+tui_start
+check "damaged download: goes on, says why" tui_wait "is damaged (wrong checksum)"
+tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
+route GET "$PROJECT/releases/latest" 000 ''
+tui_start
+check "no answer: goes on" tui_wait "Could not look for a new version"
+check "no answer: did not wait for a retry" test ! -s "$T/sleeps"
+tui_keys q; tui_wait "exit=0"; tui_stop
+check "script untouched" same "$SCRIPT" "$REAL_SCRIPT"
+SCRIPT=$REAL_SCRIPT
+teardown
+run_cli_calls() { setup; run --status; calls_matching 'releases/latest'; teardown; }
+check "without the menus: never looks" test "$(run_cli_calls)" -eq 0
+
+TEST="TUI: update"
+installed; release 99.0.0
+tui_start --repo o/r --no-update-check
 tui_wait "Update"
 tui_keys '\e[F' '\e[A' "$ENTER"; check "finds the release" tui_wait "Version 99.0.0 is available"
 check "names the file" tui_wait "my bin/harden-github.bak"
@@ -1635,7 +1680,8 @@ teardown
 TEST="TUI: update where only root may write"
 protected; touch "$T/sudo_fails"
 tui_start --repo o/r
-tui_wait "Update"
+check "does not ask for sudo by itself" tui_wait "Choose Update to install it: that needs sudo here"
+check "sudo not used" test ! -e "$T/sudo_calls"
 tui_keys '\e[F' '\e[A' "$ENTER"; check "announces sudo" tui_wait "sudo may ask for your password"
 tui_keys "$ENTER"; check "refused: back in the menus with the reason" tui_wait "it was not changed"
 check "the prompt had the normal screen" grep -aq "3 incorrect password attempts" "$T/screen"

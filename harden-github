@@ -23,7 +23,8 @@
 # Interfaces:
 #   (default)     command line, no questions asked
 #   --tui         menus: pick repositories and flags, or browse one repository at a time and turn
-#                 single settings on or off (the only place where anything can be turned off)
+#                 single settings on or off (the only place where anything can be turned off).
+#                 They update this script at the start; --no-update-check turns that off
 #   --update      replace this script with its newest release (also in the menus)
 # Install, to run it from any directory as "harden-github":
 #   ./harden-github --install        copies it to ~/.local/bin; --install DIR to any other directory
@@ -53,13 +54,14 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.8.0"
+readonly VERSION="1.9.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
 readonly MAX_ATTEMPTS=4          # tries per API call (1 + 3 retries)
+API_TRIES=$MAX_ATTEMPTS          # the same, lowered where nobody should have to wait
 readonly MAX_WAIT=300            # longest single back-off, seconds
-readonly API_TIMEOUT=60          # seconds before a hung API call is killed and retried
+API_TIMEOUT=60                   # seconds before a hung API call is killed and retried
 readonly LIST_TIMEOUT=300        # same, for the paginated repository listing
 readonly LIST_LIMIT=5000         # gh repo list cap; a warning is printed if reached
 readonly LOGIN_CMD="gh auth login --scopes repo,security_events,workflow"
@@ -101,6 +103,7 @@ DRY_RUN=0
 SKIP_FORKS=0
 ASSUME_YES=0
 DO_UPDATE=0
+AUTO_UPDATE=1                    # look for a new version when the menus start
 DO_INSTALL=0
 DO_UNINSTALL=0
 INSTALL_DIR=""                   # --install or --uninstall as typed; empty = default
@@ -145,6 +148,8 @@ Stricter hardening (off by default, not part of --all: these can block pushes or
 Interface
   --tui               menus instead of a plain run; other options given with it are
                       preselected (see docs/CONFIGURATION.md)
+  --no-update-check   with --tui: do not look for a new version at the start. Without
+                      this, the menus install it by themselves and start again
   -o, --output PATH   also append the output to a text file. A directory gets a file
                       named harden_github_DATE_TIME.txt; spaces in a file name
                       become underscores
@@ -227,6 +232,7 @@ while (($#)); do
         --uninstall=*) need_arg --uninstall "${1#*=}"; DO_UNINSTALL=1 INSTALL_DIR=${1#*=} ;;
         --install=*) need_arg --install "${1#*=}"; DO_INSTALL=1 INSTALL_DIR=${1#*=} ;;
         --tui) TUI=1 ;;
+        --no-update-check) AUTO_UPDATE=0 ;;
         -o | --output) need_arg "$1" "${2-}"; OUTPUT=$2; shift ;;
         --output=*) need_arg --output "${1#*=}"; OUTPUT=${1#*=} ;;
         --owner) need_arg "$1" "${2-}"; set_owner "$2"; shift ;;
@@ -580,7 +586,7 @@ api() {
                 ;;
             *) return 1 ;;
         esac
-        ((attempt < MAX_ATTEMPTS)) || return 1
+        ((attempt < API_TRIES)) || return 1
 
         remaining=$(header_value "$headers" x-ratelimit-remaining)
         reset=$(header_value "$headers" x-ratelimit-reset)
@@ -2850,6 +2856,10 @@ run_cli() {
 # Self-update
 # ---------------------------------------------------------------------------
 UPDATE_ERR="" NEW_VERSION="" SELF="" NEED_SUDO=0
+# Set by tui_restart for the version it starts. Not passed on to gh or git.
+UPDATED_FROM=${HARDEN_GITHUB_UPDATED_FROM-}
+unset HARDEN_GITHUB_UPDATED_FROM
+[[ $UPDATED_FROM =~ ^[0-9]{1,6}(\.[0-9]{1,6}){2}$ ]] || UPDATED_FROM=""
 
 # newer A B — true when version A (such as 1.10.0) is higher than B.
 newer() {
@@ -3212,7 +3222,18 @@ run_uninstall() {
 # Changes are made by the same functions as on the command line, in a subshell (tui_job).
 
 TUI_STTY="" ROWS=24 COLS=80 RESIZED=1 KEY="" FRAME="" Y=0
-C_GOOD="" C_BAD="" C_WARN="" C_INFO=""
+# Colours, as SGR codes. These are for NO_COLOR; tui_colors sets the others.
+C_GOOD="" C_BAD="" C_WARN="" C_INFO="" C_NOTE="" C_BOX="" C_KEY=""
+C_HEAD=7 C_SELECT=7 C_TITLE=1
+# Bottom right corner of every screen, and its colour. NEWS: lines above the main screen, until used.
+NOTICE="" C_NOTICE=""
+NEWS=()
+
+# tui_colors — the 16 standard colours only, so that they follow the theme of the terminal.
+tui_colors() {
+    C_GOOD=32 C_BAD=31 C_WARN=33 C_INFO=36 C_NOTE=36 C_BOX=34 C_KEY="1;36"
+    C_HEAD="1;97;44" C_SELECT="30;46" C_TITLE="1;34"
+}
 
 # tui_size — read the terminal size; called at start and after SIGWINCH.
 tui_size() {
@@ -3301,6 +3322,44 @@ fit() {
 # put TEXT [SGR] — add a line to the frame, cut to the width of the screen.
 put() { put_raw "${2:+$'\e['$2m}${1:0:COLS}${2:+$'\e[0m'}"; }
 
+# paint TEXT SGR — set REPLY to TEXT in that colour; as it is when SGR is empty.
+paint() { REPLY="${2:+$'\e['$2m}$1${2:+$'\e[0m'}"; }
+
+# put_top LINE — add a line above a list, coloured by what it says.
+put_top() {
+    local sgr=""
+    case $1 in
+        " ✓ "* | "  Turn on: "*) sgr=$C_GOOD ;;
+        "  Turn OFF: "* | *" less secure."*) sgr=$C_BAD ;;
+        " ⚠ "*) sgr=$C_WARN ;;
+        " https://"* | "  https://"*) sgr=$C_INFO ;;
+        " Apply to "* | " Change "* | " Browse: "* | " Repository "* | " Version "* | " This is "*) sgr=$C_TITLE ;;
+    esac
+    put "$1" "$sgr"
+}
+
+# key_help TEXT — set REPLY to a line of key help ("Enter open   Esc back") with the keys coloured.
+key_help() {
+    local rest="$1   " group word keys out=""
+    while [[ -n $rest ]]; do
+        group=${rest%%"   "*} rest=${rest#*"   "} keys=""
+        while [[ -n $group ]]; do
+            word=${group%% *}
+            case $word in
+                ↑↓ | ←→ | Enter | Esc | Space | Ctrl-C | PgUp | PgDn | [a-z/]) ;;
+                *) break ;;
+            esac
+            keys+=${keys:+ }$word
+            [[ $group == *" "* ]] || { group=""; break; }
+            group=${group#* }
+        done
+        [[ -z $keys ]] || paint "$keys" "$C_KEY"
+        out+="${out:+   }${keys:+$REPLY${group:+ }}"
+        [[ -z $group ]] || { paint "$group" 2; out+=$REPLY; }
+    done
+    REPLY=$out
+}
+
 # put_raw LINE — the same for a line that already holds colours and fits.
 put_raw() {
     Y=$((Y + 1))
@@ -3317,18 +3376,33 @@ frame_begin() {
     gap=$((COLS - ${#left} - ${#link}))
     ((gap >= 0)) || gap=0
     printf -v gap '%*s' "$gap" ''
-    put "$left$gap$link" 7
+    put "$left$gap$link" "$C_HEAD"
     [[ -z $LOGIN ]] || status=" Logged in to ${GH_HOST:-github.com} as $LOGIN"
-    ((!DRY_RUN)) || status+="   DRY RUN: nothing will be changed"
-    put "$status" 2
+    status=${status:0:COLS}
+    if [[ -n $LOGIN ]]; then paint "$status" 2; else paint "$status" "${C_WARN:-2}"; fi
+    if ((DRY_RUN)); then
+        gap="   DRY RUN: nothing will be changed"
+        gap=${gap:0:COLS - ${#status}} status=$REPLY
+        paint "$gap" "${C_WARN:-2}"
+        REPLY=$status$REPLY
+    fi
+    put_raw "$REPLY"
     put ""
 }
 
-# frame_end HELP — clear what is left, add the key help and show the frame.
+# frame_end HELP — clear what is left, add the key help, NOTICE if there is room, and show the frame.
 frame_end() {
+    local help=" ${1:0:COLS - 1}" gap
+    gap=$((COLS - ${#help} - ${#NOTICE} - 1))
     while ((Y < ROWS - 1)); do put ""; done
     Y=$((ROWS - 1))
-    put " $1" 2
+    key_help "${help# }"
+    help=" $REPLY"
+    if [[ -n $NOTICE ]] && ((gap >= 2)); then
+        paint "$NOTICE" "$C_NOTICE"
+        printf -v help '%s%*s%s' "$help" "$gap" '' "$REPLY"
+    fi
+    put_raw "$help"
     printf '%s' "$FRAME"
 }
 
@@ -3410,14 +3484,21 @@ list_all() {
     for i in "${L_SHOWN[@]}"; do list_toggle "$i" "$new"; done
 }
 
+# paint_mark MARK — for list_draw: colour the box of an item that is on.
+paint_mark() {
+    local note=$REPLY
+    paint "$1" "$C_GOOD"
+    mark=$REPLY REPLY=$note
+}
+
 # list_draw — one frame of the widget.
 list_draw() {
-    local n=${#L_SHOWN[@]} i idx rows room width=$((COLS - 2)) left=" " right="" text mark sgr label=0 title bar
+    local n=${#L_SHOWN[@]} i idx rows room width=$((COLS - 2)) left=" " right="" text mark sgr label=0 title bar edge head
     frame_begin
     room=$((ROWS - Y - 5 - 2 * L_BOX))
     for ((i = 0; i < ${#L_TOP[@]}; i++)); do
         if ((i == room - 1 && ${#L_TOP[@]} > room)); then put " …"; break; fi
-        put "${L_TOP[i]}"
+        put_top "${L_TOP[i]}"
     done
     rows=$((ROWS - Y - 1 - 2 * L_BOX - 3 * L_DETAIL))
     if ((L_BOX)); then
@@ -3427,7 +3508,10 @@ list_draw() {
         ((!L_TYPING)) || title=" filter: ${L_FILTER}_ "
         title=${title:0:width - 1}
         printf -v bar '%*s' "$((width - ${#title}))" ''
-        put_raw "    ┌$title${bar// /─}┐"
+        paint "┌$title${bar// /─}┐" "$C_BOX"
+        put_raw "    $REPLY"
+        paint "│" "$C_BOX"
+        left="    $REPLY" right=$REPLY
         ((rows <= n)) || rows=$((n > 0 ? n : 1))
     fi
     if ((L_POS < L_OFF)); then L_OFF=$L_POS; fi
@@ -3443,27 +3527,37 @@ list_draw() {
         put_raw "$left$REPLY$right"
     fi
     for ((i = L_OFF; i < n && i < L_OFF + rows; i++)); do
-        idx=${L_SHOWN[i]} mark="" sgr=""
+        idx=${L_SHOWN[i]} mark="" sgr="" edge=0
         if [[ -n ${L_STATE[idx]-} ]]; then
             state_box "${L_STATE[idx]}"
             mark="$REPLY "
-            [[ ${L_STATE[idx]} == on || ${L_STATE[idx]} == off ]] || sgr=2
+            case ${L_STATE[idx]} in on | off) ;; err) sgr=${C_BAD:-2} ;; *) sgr=2 ;; esac
         fi
         fit "${L_ITEMS[idx]}" "$label"
         text="$mark$REPLY  ${L_NOTES[idx]-}"
         if [[ -n ${L_WAS[idx]-} && ${L_WAS[idx]} != "${L_STATE[idx]-}" ]]; then
             text="* $mark$REPLY  will be turned ${L_STATE[idx]}" sgr=${C_WARN:-1}
         elif ((${#L_WAS[@]})); then
-            text="  $text"
+            text="  $text" edge=2
         fi
-        if ((i == L_POS)); then text="> $text" sgr=7; else text="  $text"; fi
+        if ((i == L_POS)); then text="> $text" sgr=$C_SELECT; else text="  $text"; fi
         [[ -n ${L_ITEMS[idx]} ]] || text=""
         fit "$text" "$width"
+        if [[ -z $sgr && -n $text ]]; then
+            # Neither selected, changed nor fixed: the box and the note get colours of their own.
+            edge=$((edge + 2)) text=$REPLY
+            head=${text:edge + ${#mark}:label + 2}
+            paint "${text:edge + ${#mark} + label + 2}" "$C_NOTE"
+            text=${text:0:edge}
+            [[ ${L_STATE[idx]-} != on ]] || paint_mark "$mark"
+            REPLY=$text$mark$head$REPLY
+        fi
         put_raw "$left${sgr:+$'\e['${sgr}m}$REPLY${sgr:+$'\e[0m'}$right"
     done
     if ((L_BOX)); then
         printf -v bar '%*s' "$width" ''
-        put_raw "    └${bar// /─}┘"
+        paint "└${bar// /─}┘" "$C_BOX"
+        put_raw "    $REPLY"
     fi
     if ((L_DETAIL)); then
         # An address goes on a line of its own, so that terminals recognise it as a link.
@@ -3472,7 +3566,7 @@ list_draw() {
         put ""
         put " ${text%%https://*}"
         if [[ $text == *https://* ]]; then text="https://${text#*https://}"; else text=${text:COLS - 1}; fi
-        put " $text"
+        put " $text" "$C_INFO"
     fi
     text=$L_HELP
     ((n <= rows)) || text+="   ($((L_POS + 1))/$n)"
@@ -3586,7 +3680,7 @@ job_read() {
 job_draw() {
     local i line sgr
     frame_begin
-    put " $1" 1
+    put " $1" "$C_TITLE"
     for ((i = $2; i < ${#JOB_VIEW[@]} && Y < ROWS - 1; i++)); do
         line=${JOB_VIEW[i]} sgr=""
         case $line in
@@ -3596,7 +3690,7 @@ job_draw() {
             "  →"*) sgr=$C_INFO ;;
             "  ↳"*) sgr=4 ;;
             "    [dry-run]"* | "    | "*) sgr=2 ;;
-            "--- "*) sgr=1 ;;
+            "--- "*) sgr=$C_TITLE ;;
             "["*"] elapsed "* | "Plan"*) sgr=$C_INFO ;;
         esac
         put " $line" "$sgr"
@@ -4115,12 +4209,55 @@ tui_update() {
         tui_choose 0 "OK"
         return 0
     fi
+    tui_restart
+}
+
+# tui_restart — start the version that was just installed in place of this one, with the same options.
+tui_restart() {
     # exec skips the EXIT trap, so clean up here. NO_COLOR was set for gh, not by the user.
     tui_leave
     rm -rf "$TMP_DIR"
     trap - EXIT
     [[ -n $USER_NO_COLOR ]] || unset NO_COLOR
-    exec "$BASH" "$SELF" "${ORIG_ARGS[@]}"
+    HARDEN_GITHUB_UPDATED_FROM=$VERSION exec "$BASH" "$SELF" "${ORIG_ARGS[@]}"
+}
+
+# tui_start_check — look for a newer release when the menus start, install it and start it. Says so in
+# NEWS after the restart, or in NOTICE how things are. One short try: no network is no reason to wait.
+# Does not install by itself in a dry run, in a git checkout, or where sudo would ask for a password.
+tui_start_check() {
+    local from=$UPDATED_FROM
+    if [[ -n $from ]]; then              # just restarted: this is the newest one, do not look again
+        UPDATED_FROM=""
+        NOTICE="✓ Updated to $VERSION" C_NOTICE=$C_GOOD
+        NEWS=(" ✓ Updated from version $from to $VERSION. What is new:" "   $PROJECT_URL/releases/tag/v$VERSION" "")
+        return 0
+    fi
+    ((AUTO_UPDATE)) || return 0
+    tui_message "Looking for a newer version…"
+    local API_TIMEOUT=5 API_TRIES=1
+    if ! find_release 2>/dev/null; then
+        NOTICE="Could not look for a new version" C_NOTICE=2
+        return 0
+    fi
+    if ! newer "$NEW_VERSION" "$VERSION"; then
+        NOTICE="✓ Newest version ($VERSION)" C_NOTICE=$C_GOOD
+        return 0
+    fi
+    NOTICE="Version $NEW_VERSION is available" C_NOTICE=${C_WARN:-1}
+    if ((DRY_RUN)); then return 0; fi
+    if find_self; then
+        if ((NEED_SUDO)); then
+            NEWS=(" ⚠ Version $NEW_VERSION is available. Choose Update to install it: that needs sudo here." "")
+            return 0
+        fi
+        tui_message "Installing version $NEW_VERSION…"
+        API_TIMEOUT=30
+        if fetch_release 2>/dev/null && swap_release 2>/dev/null; then tui_restart; fi
+    fi
+    L_TOP=()
+    top_wrap "$UPDATE_ERR"
+    NEWS=(" ⚠ Version $NEW_VERSION is available, but was not installed:" "${L_TOP[@]}" "")
 }
 
 # tui_main — the main screen.
@@ -4129,17 +4266,18 @@ tui_main() {
     SUMMARY_DONE=1                       # only jobs have a summary
     # Character widths need a UTF-8 locale; jobs go back to the C locale of the command line.
     if [[ $(LC_ALL=C.UTF-8; i=→; echo "${#i}") == 1 ]] 2>/dev/null; then LC_ALL=C.UTF-8; fi
-    [[ -n $USER_NO_COLOR ]] || C_GOOD=32 C_BAD=31 C_WARN=33 C_INFO=36
+    [[ -n $USER_NO_COLOR ]] || tui_colors
     trap 'RESIZED=1' WINCH
     trap tui_on_int INT
     trap 'TUI_ERR="line $LINENO: $BASH_COMMAND"' ERR
     tui_enter
     tui_login || return 0
+    tui_start_check
     tui_load_repos
     while :; do
         form_fields
         list_reset
-        L_CUR=$cur L_HELP="↑↓ move   Enter open   q quit"
+        L_CUR=$cur L_HELP="↑↓ move   Enter open   q quit" L_TOP=("${NEWS[@]}")
         L_ITEMS=("${FORM_LABELS[@]}" "" "Preview" "Apply" "Show settings" "Browse" "Update" "Quit")
         L_NOTES=("${FORM[@]}" "" "dry run: show what would change"
             "make the changes" "list the current settings of the selected repos"
@@ -4149,6 +4287,7 @@ tui_main() {
         cur=$L_CUR
         [[ $L_KEY != q ]] || return 0
         [[ $L_KEY == enter ]] || continue
+        NEWS=()
         case $cur in
             0) tui_set_owner ;;
             1) tui_pick_repos ;;

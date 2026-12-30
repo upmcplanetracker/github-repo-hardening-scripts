@@ -23,6 +23,7 @@ Options
 | `--repo OWNER/NAME` | Only this repository. Repeat it for more than one. Cannot be combined with `--owner` |
 | `--skip-forks` | Leave forked repositories alone |
 | `--tui` | Menus instead of a plain run (see below). Other options given with it are preselected |
+| `--no-update-check` | With `--tui`: do not look for a new version at the start (see "Updating") |
 | `-o PATH`, `--output PATH` | Also append the output to a text file (see below) |
 | `--status` | Only list the current settings of the repositories. Changes nothing |
 | `--dependabot` | Dependabot alerts, security updates and `.github/dependabot.yml` (see below) |
@@ -63,6 +64,8 @@ line below the list says why. In a dropdown, `a` selects all, `/` filters. `Ctrl
 Browse is the only place where the script turns things off. It works on GitHub's own settings and on the
 files the script made itself. Your own workflows, `dependabot.yml`, tag rulesets and CodeQL workflows are
 shown, never changed. Turning branch protection settings off keeps the other rules.
+
+The colours are the 16 standard ones of your terminal theme. `NO_COLOR=1` turns them off.
 
 Installing
 ----------
@@ -105,6 +108,21 @@ and asks first. Without a terminal it needs `--yes`. `--uninstall --dry-run` onl
 Updating
 --------
 
+The menus look for a new release every time they start. If there is one, they install it, start it with the same
+options, and say which version it was and is now. Otherwise the bottom right corner says that you have the newest
+version. The check gets one try of 5 seconds, so a slow network does not hold you up.
+
+They only say that there is a new version, and do not install it by themselves:
+
+* where only root may write, because `sudo` would ask for your password. Choose *Update*.
+* in a git checkout, or with `--dry-run`.
+
+`--no-update-check` turns all of this off; for good with `alias harden='harden-github --tui --no-update-check'`.
+Runs without the menus, such as cron jobs, never check and never update.
+
+> An update runs with your GitHub login, without you having looked at it. If you prefer to read changes first, use
+> `--no-update-check` and `--update`.
+
 *Update* in the menus, or `./harden-github --update`, installs the newest **release** of this project (not
 what is on `main`). The menus ask first and start the new version afterwards. `--update --dry-run` only looks.
 
@@ -115,7 +133,6 @@ what is on `main`). The menus ask first and start the new version afterwards. `-
 * In a directory that only root may change, such as `/usr/local/bin`, it asks for `sudo` to swap the file, and
   only for that. Do not start the script itself with `sudo`: root does not have your GitHub login.
 * A git checkout is not touched; use `git pull` there.
-* Nothing is checked or installed unless you ask for it.
 
 Plan and confirmation
 ---------------------
