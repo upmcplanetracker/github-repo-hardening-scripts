@@ -29,7 +29,22 @@ Quick start
 
 Add `--repo OWNER/NAME` to work on one repository, and `--output ~/logs/` to keep the output in a text file.
 
-To run it from anywhere, move it to a directory in your `PATH`, such as `~/.local/bin` or `/usr/local/bin`. *Update* in the menus, or `--update`, installs the newest release wherever the script is.
+Install it on your PATH
+-----------------------
+
+It runs from any directory as it is. To start it as plain `harden-github`, without `./`:
+
+    ./harden-github --install                    # copies it to ~/.local/bin
+    ./harden-github --install /usr/local/bin     # or to any other directory; asks for sudo if needed
+
+It says whether that directory is in your `PATH`. If it is not, add it and reload bash:
+
+    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+    source ~/.bashrc
+
+Only terminals that are already open need the `source`. If bash still starts an old copy, run `hash -r`.
+
+*Update* in the menus, or `harden-github --update`, installs the newest release wherever the script is.
 
 Dependabot and CodeQL
 ---------------------

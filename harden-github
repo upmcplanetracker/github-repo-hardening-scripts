@@ -25,6 +25,12 @@
 #   --tui         menus: pick repositories and flags, or browse one repository at a time and turn
 #                 single settings on or off (the only place where anything can be turned off)
 #   --update      replace this script with its newest release (also in the menus)
+# Install, to run it from any directory as "harden-github":
+#   ./harden-github --install        copies it to ~/.local/bin; --install DIR to any other directory
+#   When that directory is not in the PATH yet, --install prints the two commands that add it and
+#   reload bash. For ~/.local/bin:
+#     echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+#     source ~/.bashrc
 #
 # Every setting is read before it is written, so re-runs make no changes to compliant
 # repositories. See docs/CONFIGURATION.md for details. Run with --help for options.
@@ -46,7 +52,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.6.0"
+readonly VERSION="1.7.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
@@ -94,6 +100,8 @@ DRY_RUN=0
 SKIP_FORKS=0
 ASSUME_YES=0
 DO_UPDATE=0
+DO_INSTALL=0
+INSTALL_DIR=""                   # --install as typed; empty = ~/.local/bin
 TUI=0
 OUTPUT=""                        # --output as typed; OUTPUT_FILE is the resolved file
 OWNER=""
@@ -138,6 +146,16 @@ Interface
   -o, --output PATH   also append the output to a text file. A directory gets a file
                       named harden_github_DATE_TIME.txt; spaces in a file name
                       become underscores
+
+Install
+  --install [DIR]     copy this script to DIR (default: ~/.local/bin), to run it from any
+                      directory as "harden-github". Asks for sudo when needed, as for
+                      /usr/local/bin. An older copy there is kept as harden-github.bak.
+                      With --dry-run: only show what it would do
+  If DIR is not in your PATH, add it and reload bash (--install prints this for your DIR):
+      echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+      source ~/.bashrc
+  If bash still starts an old copy afterwards: hash -r
 
 Other
   --status            only list the current settings of the repositories
@@ -193,6 +211,11 @@ while (($#)); do
         -n | --dry-run) DRY_RUN=1 ;;
         -y | --yes) ASSUME_YES=1 ;;
         --update) DO_UPDATE=1 ;;
+        --install)
+            DO_INSTALL=1
+            if (($# > 1)) && [[ $2 != -* ]]; then need_arg "$1" "$2"; INSTALL_DIR=$2; shift; fi
+            ;;
+        --install=*) need_arg --install "${1#*=}"; DO_INSTALL=1 INSTALL_DIR=${1#*=} ;;
         --tui) TUI=1 ;;
         -o | --output) need_arg "$1" "${2-}"; OUTPUT=$2; shift ;;
         --output=*) need_arg --output "${1#*=}"; OUTPUT=${1#*=} ;;
@@ -216,6 +239,9 @@ settings=$((DO_DEPENDABOT || DO_CODEQL || DO_ACTIONS || DO_IMMUTABLE || DO_TRIVY
 if ((DO_UPDATE)) && { ((TUI || DO_STATUS || settings || ${#REPOS[@]})) || [[ -n $OWNER$OUTPUT ]]; }; then
     die "--update cannot be combined with other options, except --dry-run (the menus have it too)"
 fi
+if ((DO_INSTALL)) && { ((DO_UPDATE || TUI || DO_STATUS || settings || ${#REPOS[@]})) || [[ -n $OWNER$OUTPUT ]]; }; then
+    die "--install cannot be combined with other options, except --dry-run"
+fi
 [[ -z $OWNER || ${#REPOS[@]} -eq 0 ]] || die "--owner and --repo are mutually exclusive"
 [[ -z $OWNER || $OWNER =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "invalid --owner: $OWNER"
 readonly REPO_RE='^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+$'
@@ -224,6 +250,7 @@ for r in "${REPOS[@]}"; do
 done
 
 for cmd in gh jq base64 awk sed mktemp; do
+    ((!DO_INSTALL)) || break         # copying the script needs none of them
     command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
 done
 
@@ -2947,6 +2974,129 @@ run_update() {
 }
 
 # ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+# Copies $1 to $2, creating the directory. A file that is already there stays as $2.bak, and the copy
+# takes its place by a rename. A program of its own, because this is all that may have to run as root.
+# shellcheck disable=SC2016  # expanded by the shell that runs it
+readonly INSTALL_SH='
+set -e
+umask 022
+mkdir -p -- "${2%/*}/"
+staged=$(mktemp "${2%/*}/.harden-github.XXXXXX")
+trap '\''rm -f -- "$staged"'\'' EXIT
+cat -- "$1" >"$staged"
+chmod 755 "$staged"
+[ ! -e "$2" ] || cp -p -- "$2" "$2.bak"
+mv -f -- "$staged" "$2"'
+
+# resolve_install_dir — make INSTALL_DIR absolute: default filled in, leading ~ expanded.
+resolve_install_dir() {
+    if [[ -z $INSTALL_DIR ]]; then
+        # With sudo, ~ is root's home: a copy there would be of no use to the user.
+        ((EUID != 0)) || [[ -z ${SUDO_USER-} ]] ||
+            die "run --install without sudo (it asks for sudo when needed), or name a directory: --install /usr/local/bin"
+        # shellcheck disable=SC2088  # expanded below
+        INSTALL_DIR='~/.local/bin'
+    fi
+    # shellcheck disable=SC2088  # a literal ~ is what --install=~/bin contains
+    case $INSTALL_DIR in
+        '~' | '~/'*)
+            [[ ${HOME-} == /* ]] || die "HOME is not set; name a directory: --install DIR"
+            INSTALL_DIR=${HOME%/}${INSTALL_DIR#'~'}
+            ;;
+    esac
+    if [[ -d $INSTALL_DIR ]]; then
+        INSTALL_DIR=$(CDPATH='' cd -- "$INSTALL_DIR" && pwd) || die "cannot open $INSTALL_DIR"
+    elif [[ $INSTALL_DIR != /* ]]; then
+        INSTALL_DIR=$PWD/${INSTALL_DIR#./}
+    fi
+    while [[ $INSTALL_DIR == */ ]]; do INSTALL_DIR=${INSTALL_DIR%/}; done
+    # A colon cannot be in PATH at all; the others would need quoting in the line for ~/.bashrc.
+    [[ $INSTALL_DIR != *[\'\"\$\`\\:$'\n']* ]] || die "--install: the directory name contains a character that does not work in PATH: $INSTALL_DIR"
+}
+
+# in_path DIR — true when bash looks for commands in DIR.
+in_path() {
+    local entry
+    local -a entries
+    IFS=: read -ra entries <<<"${PATH-}"
+    for entry in "${entries[@]}"; do
+        [[ -n $entry ]] || continue
+        if [[ ${entry%/} == "$1" || $entry -ef $1 ]]; then return 0; fi
+    done
+    return 1
+}
+
+# path_help DIR — say how to start the script from DIR by name: at once, or after adding DIR to the
+# PATH and reloading bash. Only prints; ~/.bashrc belongs to the user.
+path_help() {
+    local line shown=$1 first
+    if in_path "$1"; then
+        echo "$1 is in your PATH, so this works from any directory: harden-github --tui"
+        first=$(type -P harden-github) || first=""
+        if [[ -n $first && ! $first -ef $1/harden-github ]] && ((!DRY_RUN)); then
+            echo "But $first comes first in your PATH and is started instead. Remove it, or install to ${first%/*}."
+        fi
+        echo "If bash does not find it, or still starts an old copy, run: hash -r"
+        return 0
+    fi
+    # shellcheck disable=SC2016  # $HOME and $PATH are for ~/.bashrc
+    if [[ -n ${HOME-} && $1 == "${HOME%/}"/* ]]; then shown='$HOME'${1#"${HOME%/}"}; fi
+    line="export PATH=\"$shown:\$PATH\""
+    if [[ -n ${HOME-} ]] && grep -qxF -- "$line" "$HOME/.bashrc" 2>/dev/null; then
+        echo "$1 is in your ~/.bashrc, but not in the PATH of this terminal yet. Reload bash:"
+    else
+        echo "$1 is not in your PATH yet. Add it, then reload bash in this terminal:"
+        echo
+        echo "    echo '$line' >> ~/.bashrc"
+    fi
+    echo "    source ~/.bashrc"
+    echo
+    echo "New terminals have it by themselves. After that, this works from any directory: harden-github --tui"
+}
+
+# run_install — --install: copy the running script to INSTALL_DIR and explain the PATH. No network.
+run_install() {
+    local src dest dir old=""
+    local -a as_root=()
+    SUMMARY_DONE=1
+    src=$(readlink -f -- "${BASH_SOURCE[0]-}") || src=""
+    [[ -f $src ]] || die "this script does not run from a file; download it first, then run ./harden-github --install"
+    resolve_install_dir
+    dest=$INSTALL_DIR/harden-github
+    [[ ! -d $dest ]] || die "$dest is a directory"
+    if [[ -x $dest ]] && { [[ $src -ef $dest ]] || cmp -s -- "$src" "$dest"; }; then
+        echo "harden-github $VERSION is already installed as $dest"
+        path_help "$INSTALL_DIR"
+        return 0
+    fi
+
+    # The nearest directory that exists decides whether root is needed.
+    dir=$INSTALL_DIR
+    while [[ -n $dir && ! -e $dir ]]; do dir=${dir%/*}; done
+    [[ -d ${dir:-/} ]] || die "$dir is not a directory"
+    if [[ ! -w ${dir:-/} ]]; then
+        if ((EUID == 0)) || ! command -v sudo >/dev/null 2>&1; then die "no permission to write to ${dir:-/}"; fi
+        as_root=(sudo --)
+    fi
+
+    [[ ! -e $dest ]] || old="The file that was there is now $dest.bak"
+    if ((DRY_RUN)); then
+        echo "Would install harden-github $VERSION as $dest${as_root[0]:+ (with sudo)}"
+        path_help "$INSTALL_DIR"
+        return 0
+    fi
+    ((!${#as_root[@]})) || echo "Only root may change ${dir:-/}, so sudo is needed to copy the script there."
+    if ! "${as_root[@]}" "$BASH" -c "$INSTALL_SH" harden-github "$src" "$dest" || ! cmp -s -- "$src" "$dest"; then
+        die "could not install $dest"
+    fi
+    echo "Installed harden-github $VERSION as $dest"
+    [[ -z $old ]] || echo "$old"
+    path_help "$INSTALL_DIR"
+}
+
+# ---------------------------------------------------------------------------
 # TUI: terminal
 # ---------------------------------------------------------------------------
 # Plain bash and stty. Every screen is drawn as one string: a header with the login on the left and the
@@ -3907,4 +4057,4 @@ tui_main() {
 }
 
 # One line on purpose: bash reads scripts as it goes, and this one may be updated while running.
-if ((TUI)); then tui_main; elif ((DO_UPDATE)); then run_update; else run_cli; fi; exit 0
+if ((TUI)); then tui_main; elif ((DO_UPDATE)); then run_update; elif ((DO_INSTALL)); then run_install; else run_cli; fi; exit 0

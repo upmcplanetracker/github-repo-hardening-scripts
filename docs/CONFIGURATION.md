@@ -37,6 +37,7 @@ Options
 | `--pin-actions` | Only actions pinned to a commit SHA may run (see below) |
 | `--strict` | `--require-pr --protect-tags --pin-actions` |
 | `-y`, `--yes` | Do not ask before making changes (see "Plan and confirmation") |
+| `--install [DIR]` | Copy this script to `DIR`, by default `~/.local/bin` (see "Installing") |
 | `--update` | Replace this script with its newest release (see "Updating") |
 | `-n`, `--dry-run` | Read the current state and print the writes it would make, without making them |
 | `-V`, `--version` | Show the version |
@@ -61,6 +62,29 @@ line below the list says why. In a dropdown, `a` selects all, `/` filters. `Ctrl
 Browse is the only place where the script turns things off. It works on GitHub's own settings and on the
 files the script made itself. Your own workflows, `dependabot.yml`, tag rulesets and CodeQL workflows are
 shown, never changed. Turning branch protection settings off keeps the other rules.
+
+Installing
+----------
+
+The script is one file and runs from any directory. `./harden-github --install` copies it to `~/.local/bin`,
+`--install DIR` to any other directory, so that it starts as `harden-github`.
+
+* `DIR` is created if it does not exist. Where only root may write, it asks for `sudo`, and only for the copy.
+  Do not start the script itself with `sudo`.
+* A different file that is already there is kept as `harden-github.bak`.
+* It does not change `~/.bashrc`. If `DIR` is not in your `PATH`, it prints the commands that add it.
+* It needs no login and no network. `--install --dry-run` only shows what it would do.
+* To remove it: `rm ~/.local/bin/harden-github`, and `harden-github.bak` if there is one.
+
+**Reloading bash.** A terminal that is already open keeps its old `PATH`:
+
+| When | Run |
+|---|---|
+| you added a line to `~/.bashrc` | `source ~/.bashrc`, or open a new terminal |
+| bash still starts an old copy, or one that you removed | `hash -r` (bash remembers where it found a command) |
+| to see which copy is started | `type -a harden-github` |
+
+Other shells have their own startup file, such as `~/.zshrc`.
 
 Updating
 --------
