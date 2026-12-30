@@ -24,6 +24,7 @@
 #   (default)     command line, no questions asked
 #   --tui         menus: pick repositories and flags, or browse one repository at a time and turn
 #                 single settings on or off (the only place where anything can be turned off)
+#   --update      replace this script with its newest release (also in the menus)
 #
 # Every setting is read before it is written, so re-runs make no changes to compliant
 # repositories. See docs/CONFIGURATION.md for details. Run with --help for options.
@@ -45,8 +46,9 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.4.0"
+readonly VERSION="1.5.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
+readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
 readonly MAX_ATTEMPTS=4          # tries per API call (1 + 3 retries)
 readonly MAX_WAIT=300            # longest single back-off, seconds
@@ -87,6 +89,7 @@ DO_TRIVY_WEEKLY=0
 DRY_RUN=0
 SKIP_FORKS=0
 ASSUME_YES=0
+DO_UPDATE=0
 TUI=0
 OUTPUT=""                        # --output as typed; OUTPUT_FILE is the resolved file
 OWNER=""
@@ -137,6 +140,8 @@ Other
   -y, --yes           do not ask before making changes. Without it, a run from a terminal
                       shows its plan and asks; cron jobs and services are never asked
   -n, --dry-run       read current state and print the changes without making them
+  --update            replace this script with its newest release on GitHub; the old
+                      version is kept as harden-github.bak. With --dry-run: only look
   -V, --version       show the version
   -h, --help          show this help
 
@@ -162,6 +167,7 @@ set_owner() {
     OWNER=$1
 }
 
+readonly ORIG_ARGS=("$@")        # to start again after an update
 while (($#)); do
     case $1 in
         --dependabot) DO_DEPENDABOT=1 ;;
@@ -181,6 +187,7 @@ while (($#)); do
         --skip-forks) SKIP_FORKS=1 ;;
         -n | --dry-run) DRY_RUN=1 ;;
         -y | --yes) ASSUME_YES=1 ;;
+        --update) DO_UPDATE=1 ;;
         --tui) TUI=1 ;;
         -o | --output) need_arg "$1" "${2-}"; OUTPUT=$2; shift ;;
         --output=*) need_arg --output "${1#*=}"; OUTPUT=${1#*=} ;;
@@ -196,9 +203,13 @@ while (($#)); do
 done
 
 [[ -z $CI_MODE || $CI_MODE =~ ^(auto|push|release)$ ]] || die "invalid --ci: $CI_MODE (want auto, push or release)"
-if ((DO_STATUS)) && { ((TUI || DO_DEPENDABOT || DO_CODEQL || DO_ACTIONS || DO_IMMUTABLE ||
-    DO_REQUIRE_PR || DO_PROTECT_TAGS || DO_PIN_ACTIONS || DO_TRIVY || DO_TRIVY_WEEKLY)) || [[ -n $CI_MODE ]]; }; then
+settings=$((DO_DEPENDABOT || DO_CODEQL || DO_ACTIONS || DO_IMMUTABLE || DO_TRIVY || DO_TRIVY_WEEKLY ||
+    DO_REQUIRE_PR || DO_PROTECT_TAGS || DO_PIN_ACTIONS))
+[[ -z $CI_MODE ]] || settings=1
+((!DO_STATUS || !(TUI || settings))) ||
     die "--status only reads; it cannot be combined with --tui or options that change settings"
+if ((DO_UPDATE)) && { ((TUI || DO_STATUS || settings || ${#REPOS[@]})) || [[ -n $OWNER$OUTPUT ]]; }; then
+    die "--update cannot be combined with other options, except --dry-run (the menus have it too)"
 fi
 [[ -z $OWNER || ${#REPOS[@]} -eq 0 ]] || die "--owner and --repo are mutually exclusive"
 [[ -z $OWNER || $OWNER =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "invalid --owner: $OWNER"
@@ -2645,6 +2656,125 @@ run_cli() {
 }
 
 # ---------------------------------------------------------------------------
+# Self-update
+# ---------------------------------------------------------------------------
+UPDATE_ERR="" NEW_VERSION="" SELF=""
+
+# newer A B — true when version A (such as 1.10.0) is higher than B.
+newer() {
+    local i
+    local -a a b
+    IFS=. read -ra a <<<"$1"
+    IFS=. read -ra b <<<"$2"
+    for i in 0 1 2; do
+        if ((10#${a[i]} > 10#${b[i]})); then return 0; fi
+        if ((10#${a[i]} < 10#${b[i]})); then return 1; fi
+    done
+    return 1
+}
+
+# find_release — set NEW_VERSION to the newest published release of this script (never a draft, a
+# pre-release or what is on main). Returns 1 with UPDATE_ERR set when that is unknown. The project is
+# on github.com, also for someone whose GH_HOST is a server of their own.
+find_release() {
+    NEW_VERSION="" UPDATE_ERR=""
+    if ! GH_HOST=github.com api GET "repos/$PROJECT/releases/latest"; then
+        UPDATE_ERR="cannot look up the newest release: $(api_err)"
+        [[ $API_STATUS != 401 ]] || UPDATE_ERR+=" (run: $LOGIN_CMD)"
+        return 1
+    fi
+    NEW_VERSION=$(jq -r '.tag_name? | strings | select(test("^v[0-9]{1,6}(\\.[0-9]{1,6}){2}$")) | ltrimstr("v")' <<<"$API_BODY")
+    if [[ -z $NEW_VERSION ]]; then
+        UPDATE_ERR="cannot look up the newest release: unexpected data from API"
+        return 1
+    fi
+}
+
+# find_self — set SELF to the file this script runs from. Returns 1 with UPDATE_ERR set when it
+# cannot be replaced, or should not be.
+find_self() {
+    local dir rc=0
+    UPDATE_ERR=""
+    SELF=$(readlink -f -- "${BASH_SOURCE[0]}") || SELF=""
+    dir=${SELF%/*}
+    if [[ ! -f $SELF ]]; then
+        UPDATE_ERR="this script does not run from a file, so there is nothing to update"
+    elif [[ -e $dir/.git ]]; then
+        # 1 = not tracked: just a download that lies in a repository. Anything else: hands off.
+        git -C "$dir" ls-files --error-unmatch -- "${SELF##*/}" >/dev/null 2>&1 || rc=$?
+        ((rc == 1)) || UPDATE_ERR="$SELF is part of a git checkout; update it with git pull"
+    fi
+    if [[ -z $UPDATE_ERR && ! -w ${dir:-/} ]]; then
+        UPDATE_ERR="no permission to replace $SELF"
+    fi
+    [[ -z $UPDATE_ERR ]]
+}
+
+# blob_id FILE — git's checksum of a file, which the GitHub API gives for every file.
+blob_id() {
+    local tool=sha1sum
+    command -v sha1sum >/dev/null 2>&1 || tool=shasum
+    { printf 'blob %s\0' "$(($(wc -c <"$1")))"; cat -- "$1"; } | "$tool" | cut -c 1-40
+}
+
+# install_release — replace SELF with release NEW_VERSION. Returns 1 with UPDATE_ERR set and SELF
+# untouched when anything is wrong. The download has to match GitHub's checksum, be valid bash and
+# carry the right version number. The old version stays as SELF.bak. The new one takes its place by
+# a rename, so there is a working script at every moment.
+install_release() {
+    local new="$TMP_DIR/update" sha staged=""
+    if ! GH_HOST=github.com api GET "repos/$PROJECT/contents/harden-github?ref=v$NEW_VERSION"; then
+        UPDATE_ERR="download of version $NEW_VERSION failed: $(api_err)"
+        return 1
+    fi
+    sha=$(jq -r '.sha? // ""' <<<"$API_BODY")
+    if ! jq -ej '.content | strings | gsub("\n"; "") | @base64d' <<<"$API_BODY" >"$new" 2>/dev/null ||
+        [[ $(blob_id "$new") != "$sha" ]]; then
+        UPDATE_ERR="download of version $NEW_VERSION is damaged (wrong checksum); nothing was changed"
+        return 1
+    fi
+    if ! "$BASH" -n "$new" 2>/dev/null || ! grep -qxF "readonly VERSION=\"$NEW_VERSION\"" "$new"; then
+        UPDATE_ERR="release $NEW_VERSION does not contain a valid script; nothing was changed"
+        return 1
+    fi
+    # cp -p first: the new file gets the permissions of the old one.
+    if staged=$(mktemp "${SELF%/*}/.harden-github.XXXXXX" 2>/dev/null) && {
+        cp -p -- "$SELF" "$staged" && cat -- "$new" >"$staged" &&
+            cp -p -- "$SELF" "$SELF.bak" && mv -f -- "$staged" "$SELF"
+    } 2>/dev/null; then
+        return 0
+    fi
+    [[ -z $staged ]] || rm -f -- "$staged"
+    UPDATE_ERR="could not write to ${SELF%/*}; $SELF was not changed"
+    return 1
+}
+
+# version_text — set REPLY to how this version compares to the newest release.
+version_text() {
+    if newer "$NEW_VERSION" "$VERSION"; then
+        REPLY="Version $NEW_VERSION is available, this is $VERSION."
+    elif newer "$VERSION" "$NEW_VERSION"; then
+        REPLY="This is $VERSION, newer than the newest release ($NEW_VERSION)."
+    else
+        REPLY="This is $VERSION, the newest version."
+    fi
+}
+
+# run_update — --update: look, install, say what happened.
+run_update() {
+    SUMMARY_DONE=1
+    find_release || die "$UPDATE_ERR"
+    version_text
+    echo "$REPLY"
+    newer "$NEW_VERSION" "$VERSION" || return 0
+    echo "What is new: $PROJECT_URL/releases/tag/v$NEW_VERSION"
+    ((!DRY_RUN)) || return 0
+    find_self || die "$UPDATE_ERR"
+    install_release || die "$UPDATE_ERR"
+    echo "Updated $SELF. The old version is $SELF.bak"
+}
+
+# ---------------------------------------------------------------------------
 # TUI: terminal
 # ---------------------------------------------------------------------------
 # Plain bash and stty. Every screen is drawn as one string: a header with the login on the left and the
@@ -3509,6 +3639,48 @@ tui_set_owner() {
     tui_load_repos
 }
 
+# tui_update — look for a newer release, install it after asking and start it in place of this one.
+tui_update() {
+    tui_message "Looking for a newer version…"
+    L_TOP=()
+    if ! find_release 2>/dev/null; then
+        top_wrap "$UPDATE_ERR"
+        tui_choose 0 "OK"
+        return 0
+    fi
+    version_text
+    L_TOP=(" $REPLY")
+    if ! newer "$NEW_VERSION" "$VERSION"; then
+        tui_choose 0 "OK"
+        return 0
+    fi
+    L_TOP+=(" What is new:" " $PROJECT_URL/releases" "")
+    if ((DRY_RUN)); then UPDATE_ERR="this is a dry run"; fi
+    if [[ -n $UPDATE_ERR ]] || ! find_self; then
+        top_wrap "It cannot be installed from here: $UPDATE_ERR."
+        tui_choose 0 "OK"
+        return 0
+    fi
+    top_wrap "It replaces $SELF"
+    top_wrap "The old version is kept as $SELF.bak"
+    L_TOP+=("" " harden-github then starts again. Your selection on the main screen is lost.")
+    tui_choose 0 "Update and restart" "Not now"
+    [[ $REPLY == 0 ]] || return 0
+    tui_message "Installing version $NEW_VERSION…"
+    if ! install_release 2>/dev/null; then
+        L_TOP=()
+        top_wrap "$UPDATE_ERR"
+        tui_choose 0 "OK"
+        return 0
+    fi
+    # exec skips the EXIT trap, so clean up here. NO_COLOR was set for gh, not by the user.
+    tui_leave
+    rm -rf "$TMP_DIR"
+    trap - EXIT
+    [[ -n $USER_NO_COLOR ]] || unset NO_COLOR
+    exec "$BASH" "$SELF" "${ORIG_ARGS[@]}"
+}
+
 # tui_main — the main screen.
 tui_main() {
     local cur=1 i
@@ -3526,10 +3698,11 @@ tui_main() {
         form_fields
         list_reset
         L_CUR=$cur L_HELP="↑↓ move   Enter open   q quit"
-        L_ITEMS=("${FORM_LABELS[@]}" "" "Preview" "Apply" "Show settings" "Browse" "Quit")
+        L_ITEMS=("${FORM_LABELS[@]}" "" "Preview" "Apply" "Show settings" "Browse" "Update" "Quit")
         L_NOTES=("${FORM[@]}" "" "dry run: show what would change"
             "make the changes" "list the current settings of the selected repos"
-            "one repo at a time: see and change its settings" "")
+            "one repo at a time: see and change its settings"
+            "get the newest version of this script" "")
         tui_list "q"
         cur=$L_CUR
         [[ $L_KEY != q ]] || return 0
@@ -3543,10 +3716,11 @@ tui_main() {
             6) tui_batch apply ;;
             7) tui_batch show ;;
             8) tui_browse ;;
-            9) return 0 ;;
+            9) tui_update ;;
+            10) return 0 ;;
         esac
     done
 }
 
 # One line on purpose: bash reads scripts as it goes, and this one may be updated while running.
-if ((TUI)); then tui_main; else run_cli; fi; exit 0
+if ((TUI)); then tui_main; elif ((DO_UPDATE)); then run_update; else run_cli; fi; exit 0

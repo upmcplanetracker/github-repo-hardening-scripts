@@ -779,6 +779,87 @@ for args in --yes --dry-run --status; do
 done
 teardown
 
+# --- Update ----------------------------------------------------------------------------------------
+PROJECT=repos/upmcplanetracker/github-repo-hardening-scripts
+
+# release VERSION [JQ_FILTER] — offer VERSION as the newest release: this script with that number.
+# JQ_FILTER changes the API's answer for the file.
+release() {
+    sed "s/^readonly VERSION=.*/readonly VERSION=\"$1\"/" "$REAL_SCRIPT" >"$T/release"
+    route GET "$PROJECT/releases/latest" 200 "{\"tag_name\":\"v$1\"}"
+    route GET "$PROJECT/contents/harden-github?ref=v$1" 200 "$(jq -Rsc --arg sha "$(
+        { printf 'blob %s\0' "$(($(wc -c <"$T/release")))"; cat "$T/release"; } | sha1sum | cut -c 1-40)" \
+        "{sha: \$sha, content: (@base64 | [scan(\".{1,60}\")] | join(\"\\n\"))} | ${2:-.}" "$T/release")"
+}
+
+# installed — put a copy of the script into a directory of its own and use that for run and tui_start.
+REAL_SCRIPT=$SCRIPT
+installed() {
+    setup
+    mkdir "$T/my bin"
+    SCRIPT="$T/my bin/harden-github"
+    cp "$REAL_SCRIPT" "$SCRIPT"
+    chmod 750 "$SCRIPT"
+}
+same() { cmp -s "$1" "$2"; }
+
+TEST="--update installs the newest release"
+installed; release 99.10.0
+ln -s "$SCRIPT" "$T/link"
+run --update --dry-run
+check "dry run: exit 0" test "$RC" -eq 0
+check "dry run: says what is available" grep -q "^Version 99.10.0 is available, this is " <<<"$OUT"
+check "dry run: not installed" same "$SCRIPT" "$REAL_SCRIPT"
+real=$SCRIPT SCRIPT="$T/link"; run --update; SCRIPT=$real
+check "exit 0" test "$RC" -eq 0
+check "exactly the released file" same "$SCRIPT" "$T/release"
+check "permissions kept" test "$(stat -c %a "$SCRIPT")" = 750
+check "a link stays a link" test -L "$T/link"
+check "old version kept" same "$SCRIPT.bak" "$REAL_SCRIPT"
+check "nothing else left behind" test "$(find "$T/my bin" -type f | wc -l)" -eq 2
+check "no summary of a run" test "$(grep -c '=====' <<<"$OUT")" -eq 0
+run --version
+check "the new version runs" test "$OUT" = "harden-github 99.10.0"
+run --update
+check "up to date" grep -qx "This is 99.10.0, the newest version." <<<"$OUT"
+release 99.9.0; run --update
+check "never back to an older one (99.10 > 99.9)" grep -q "newer than the newest release (99.9.0)" <<<"$OUT"
+check "older one not installed" test "$(calls_matching 'ref=v99.9.0')" -eq 0
+teardown
+
+TEST="--update keeps the script when something is wrong"
+installed
+# shellcheck disable=SC2016  # jq filters
+for bad in '.content = .content[0:4000]' '.sha = "0123456789012345678901234567890123456789"' 'del(.content)'; do
+    release 99.0.0 "$bad"; run --update
+    check "damaged download: exit 2 for $bad" test "$RC" -eq 2
+    check "damaged download: says so" grep -q "damaged (wrong checksum); nothing was changed" <<<"$OUT"
+done
+release 99.0.0; route GET "$PROJECT/releases/latest" 200 '{"tag_name":"v99.0.1"}'
+file_answer=$(jq -Rsc --arg sha "$(printf 'blob 3\0hi\n' | sha1sum | cut -c 1-40)" '{sha: $sha, content: @base64}' <<<hi)
+route GET "$PROJECT/contents/harden-github?ref=v99.0.1" 200 "$file_answer"
+run --update
+check "not our script" grep -q "does not contain a valid script" <<<"$OUT"
+for tag in '"latest"' '"v1.2"' '"v1.2.3; rm -rf x"' null; do
+    route GET "$PROJECT/releases/latest" 200 "{\"tag_name\":$tag}"; run --update
+    check "odd release name $tag" grep -q "unexpected data from API" <<<"$OUT"
+done
+route GET "$PROJECT/releases/latest" 404 '{"message":"Not Found"}'; run --update
+check "no release: exit 2" test "$RC" -eq 2
+touch "$T/logged_out"; run --update
+check "no login: says how" grep -q "gh auth login" <<<"$OUT"
+rm "$T/logged_out"
+check "script untouched" same "$SCRIPT" "$REAL_SCRIPT"
+check "no backup, no leftovers" test "$(find "$T/my bin" -type f | wc -l)" -eq 1
+release 99.0.0
+mkdir "$T/my bin/.git"; run --update
+check "git checkout: not touched" grep -q "part of a git checkout; update it with git pull" <<<"$OUT"
+check "git checkout: exit 2" test "$RC" -eq 2
+run --update --repo o/r
+check "not with other options" test "$RC" -eq 2
+SCRIPT=$REAL_SCRIPT
+teardown
+
 # --- Progress --------------------------------------------------------------------------------------
 TEST="progress between repositories"
 setup
@@ -1189,6 +1270,24 @@ tui_wait "Changing o/r: done" || true
 tui_keys "$ENTER"; check "read again" tui_wait "[ ] Immutable releases"
 tui_keys '\x03'; check "Ctrl-C quits" tui_wait "exit=130"
 tui_stop
+teardown
+
+TEST="TUI: update"
+installed; release 99.0.0
+tui_start --repo o/r
+tui_wait "Update"
+tui_keys '\e[F' '\e[A' "$ENTER"; check "finds the release" tui_wait "Version 99.0.0 is available"
+check "names the file" tui_wait "my bin/harden-github.bak"
+check "asks first" same "$SCRIPT" "$REAL_SCRIPT"
+tui_keys "$ENTER"; check "the new version starts, with the same arguments" tui_wait "harden-github 99.0.0"
+check "arguments kept" tui_wait "[ o/r "
+check "installed" same "$SCRIPT" "$T/release"
+tui_keys '\e[F' '\e[A' "$ENTER"; check "now up to date" tui_wait "This is 99.0.0, the newest version."
+tui_keys "$ENTER"; tui_wait "Browse"
+tui_keys q; check "quits" tui_wait "exit=0"
+tui_stop
+check "temp dirs removed" test -z "$(find "$T" -maxdepth 1 -name 'harden-github.*')"
+SCRIPT=$REAL_SCRIPT
 teardown
 
 TEST="TUI: no login"
