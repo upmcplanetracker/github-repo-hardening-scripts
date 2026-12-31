@@ -55,7 +55,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.12.0"
+readonly VERSION="1.12.1"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"

@@ -2,6 +2,10 @@
 
 Newest first. `harden-github` shows the entries since your version when it updates.
 
+## 1.12.1
+
+- The tests use made-up names and addresses. The script works as before.
+
 ## 1.12.0
 
 No breaking changes.
