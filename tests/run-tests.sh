@@ -1682,7 +1682,7 @@ check "exit 2" test "$RC" -eq 2
 check "no call" test ! -s "$T/calls"
 teardown
 
-# tui_start ARGS... — start the TUI in a 100x30 terminal. Its screen goes to $T/screen, tui_keys types.
+# tui_start ARGS... — start the TUI in a 100x40 terminal. Its screen goes to $T/screen, tui_keys types.
 # (Background jobs start with SIGINT ignored, see interrupt. The trap is for the shell around the TUI:
 # dash would die of the Ctrl-C that is meant for the TUI.)
 tui_start() {
@@ -1690,7 +1690,7 @@ tui_start() {
     : >"$T/screen"
     # shellcheck disable=SC2016  # expanded by the inner shell
     PATH="$T/bin:$PATH" FAKE_GH_DIR="$T" TMPDIR="$T" TERM=xterm TUI_SCRIPT=$SCRIPT TUI_ARGS="$*" TUI_AS="${AS_USER[*]}" \
-        env --default-signal=INT script -qefc 'trap : INT; stty rows 30 cols 100; $TUI_AS "$TUI_SCRIPT" --tui $TUI_ARGS; echo "exit=$?"' "$T/screen" \
+        env --default-signal=INT script -qefc 'trap : INT; stty rows 40 cols 100; $TUI_AS "$TUI_SCRIPT" --tui $TUI_ARGS; echo "exit=$?"' "$T/screen" \
         <"$T/keys" >/dev/null 2>&1 &
     TUI_PID=$!
     exec {TUI_FD}>"$T/keys"
@@ -1731,27 +1731,33 @@ setup
 route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":false}'
 route PUT repos/o/r/private-vulnerability-reporting 204 ''
 tui_start -o "$T"
-check "starts" tui_wait "none selected"
-top=$(grep -aoP -m1 '\e\[1;1H\e\[K\e\[[0-9;]+m\K[^\e]+' "$T/screen" | head -n 1)
-check "project address ends at the right edge of the first line" \
-    test "${#top}:${top##* }" = "100:https://github.com/upmcplanetracker/github-repo-hardening-scripts"
+check "starts" tui_wait "Repositories: 0 of 1"
+check "colours" grep -aqF $'\e[1;33mD\e[0m' "$T/screen"
+check "every option shows its key" tui_wait "D ▐ ▌ --dependabot"
+check "link to the project" grep -aqF $'\e]8;;https://github.com/upmcplanetracker/github-repo-hardening-scripts\e\\' "$T/screen"
 check "login shown" grep -aq "Logged in to github.com as tester" "$T/screen"
-tui_keys "$ENTER"; check "repositories dropdown" tui_wait "[ ] o/r"
-tui_keys "$SPACE"; check "select" tui_wait "[x] o/r"
-tui_keys "$ENTER"; check "one selected" tui_wait "[ o/r "
-tui_keys "$DOWN" "$ENTER"; check "flags dropdown" tui_wait "[ ] --dependabot"
-tui_keys "$DOWN" "$DOWN" "$DOWN" "$SPACE" "$ENTER"; check "flag chosen" tui_wait "[ --immutable-releases "
-tui_keys "$DOWN" "$DOWN" "$ENTER"; check "preview runs" tui_wait "Preview (no changes) for 1 repository: done"
-check "preview writes nothing" test -z "$(writes)"
-tui_keys "$ENTER"; check "back" tui_wait "Flags"
+tui_keys d; check "nothing ticked: says so" tui_wait "Tick a repository first"
+tui_keys x; check "nothing to stop: says so" tui_wait "Nothing is running"
+tui_keys "$SPACE"; check "select" tui_wait "▐X▌ o/r"
+tui_keys I; check "a letter ticks its option" tui_wait "I ▐X▌ --immutable-releases"
+check "command line" tui_wait "harden-github --immutable-releases -o $T"
+tui_keys S; check "CI on push" tui_wait "S ▐X▌ --ci push"
+tui_keys L; check "CI options exclude each other" tui_wait "S ▐ ▌ --ci push"
+check "the other one is on" tui_wait "L ▐X▌ --ci release"
+tui_keys L; check "off again" tui_wait "L ▐ ▌ --ci release"
+tui_keys d; check "dry run runs" tui_wait "Dry run (no changes) for 1 repository: done"
+check "dry run writes nothing" test -z "$(writes)"
+tui_keys c; check "copied (OSC 52)" tui_wait $'\e]52;c;'
+tui_keys o; check "options hidden" tui_wait "▶ 1 repository selected, --immutable-releases"
+tui_keys o; check "options come back" tui_wait "▼ Options"
 seq_route GET repos/o/r/private-vulnerability-reporting 200 '{"enabled":true}'
 rm -rf "$T/count"
-tui_keys "$DOWN" "$ENTER"; check "asks first" tui_wait "Apply to 1 repository"
-check "nothing written before the answer" test -z "$(writes)"
-tui_keys "$ENTER"; check "apply runs" tui_wait "Applying to 1 repository: done"
+tui_keys a; check "asks first" tui_wait "Apply to 1 repository"
+tui_keys a a a; command -p sleep 0.5
+check "a held key is no answer: nothing written" test -z "$(writes)"
+tui_keys y; check "apply runs" tui_wait "Applying to 1 repository: done"
 check "written" test "$(writes)" = "PUT repos/o/r/private-vulnerability-reporting "
 check "link to the repository" grep -aq "↳ https://github.com/o/r" "$T/screen"
-tui_keys "$ENTER"; tui_wait "Flags" || true
 tui_keys q; check "quits, exit 0" tui_wait "exit=0"
 check "terminal given back" tui_wait $'\e[?1049l'
 tui_stop
@@ -1765,22 +1771,22 @@ tree README.md
 route GET repos/o/r/actions/permissions 200 '{"enabled":true,"sha_pinning_required":false}'
 route GET "$RS" 200 '[]'
 tui_start
-tui_wait "none selected"
-tui_keys "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$ENTER"; check "browse" tui_wait "Browse: choose a repository"
-tui_keys "$ENTER"; check "settings" tui_wait "[x] Immutable releases"
+tui_wait "Repositories: 0 of 1"
+tui_keys 2; check "browse" tui_wait "Browse: choose a repository"
+tui_keys "$ENTER"; check "settings" tui_wait "I ▐X▌ Immutable releases"
 check "address of the repository" grep -aq " https://github.com/o/r" "$T/screen"
-tui_keys "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$DOWN" "$SPACE"; check "marked" tui_wait "will be turned off"
-tui_keys "$ENTER"; check "asks, back is preselected" tui_wait "> Back"
+tui_keys I; check "marked" tui_wait "will be turned off"
+tui_keys "$ENTER"; check "asks, back is preselected" tui_wait "> b Back"
 check "names it" tui_wait "Turn OFF: Immutable releases"
 tui_keys "$ENTER"; check "back keeps the mark" tui_wait "will be turned off"
 check "nothing written yet" test -z "$(writes)"
 route DELETE repos/o/r/immutable-releases 204 ''
 route GET repos/o/r/immutable-releases 404 '{"message":"Not Found"}'
-tui_keys "$ENTER"; tui_wait "> Back"
-tui_keys '\e[A' "$ENTER"; check "applied" tui_wait "immutable releases turned off"
+tui_keys "$ENTER"; tui_wait "> b Back"
+tui_keys y; check "applied" tui_wait "immutable releases turned off"
 check "one write" test "$(writes)" = "DELETE repos/o/r/immutable-releases "
 tui_wait "Changing o/r: done" || true
-tui_keys "$ENTER"; check "read again" tui_wait "[ ] Immutable releases"
+tui_keys "$ENTER"; check "read again" tui_wait "I ▐ ▌ Immutable releases"
 tui_keys '\x03'; check "Ctrl-C quits" tui_wait "exit=130"
 tui_stop
 teardown
@@ -1789,8 +1795,8 @@ TEST="TUI: updates itself at the start"
 installed; release 99.0.0
 tui_start --repo o/r
 check "installs and starts the new version, says so" tui_wait "Updated from version $("$REAL_SCRIPT" --version | cut -d ' ' -f 2) to 99.0.0"
-check "in the corner too" tui_wait "✓ Updated to 99.0.0"
-check "same arguments" tui_wait "[ o/r "
+check "beside the tabs too" tui_wait "✓ Updated to 99.0.0"
+check "same arguments" tui_wait "Repositories: 1 of 1"
 check "installed, old one kept" test "$(cksum <"$SCRIPT") $(cksum <"$SCRIPT.bak")" = "$(cksum <"$T/release") $(cksum <"$REAL_SCRIPT")"
 check "looked once, not again after the restart" test "$(calls_matching 'releases/latest')" -eq 1
 tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
@@ -1824,7 +1830,7 @@ check "dry run: only says it" tui_wait "Version 99.0.0 is available"
 tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
 : >"$T/calls"
 tui_start --no-update-check
-tui_wait "none selected"
+tui_wait "Repositories: 0 of 1"
 check "--no-update-check: does not look" test "$(calls_matching 'releases/latest')" -eq 0
 tui_keys q; tui_wait "exit=0"; tui_stop; rm "$T/keys"
 release 99.0.0 '.sha = "0123456789012345678901234567890123456789"'
@@ -1845,14 +1851,14 @@ check "without the menus: never looks" test "$(run_cli_calls)" -eq 0
 TEST="TUI: update"
 installed; release 99.0.0
 tui_start --repo o/r --no-update-check
-tui_wait "Update"
-tui_keys '\e[F' '\e[A' "$ENTER"; check "finds the release" tui_wait "Version 99.0.0 is available"
+tui_wait "u Update"
+tui_keys u; check "finds the release" tui_wait "Version 99.0.0 is available"
 check "names the file" tui_wait "my bin/harden-github.bak"
 check "asks first" same "$SCRIPT" "$REAL_SCRIPT"
 tui_keys "$ENTER"; check "the new version starts, with the same arguments" tui_wait "harden-github 99.0.0"
-check "arguments kept" tui_wait "[ o/r "
+check "arguments kept" tui_wait "Repositories: 1 of 1"
 check "installed" same "$SCRIPT" "$T/release"
-tui_keys '\e[F' '\e[A' "$ENTER"; check "now up to date" tui_wait "This is 99.0.0, the newest version."
+tui_keys u; check "now up to date" tui_wait "This is 99.0.0, the newest version."
 tui_keys "$ENTER"; tui_wait "Browse"
 tui_keys q; check "quits" tui_wait "exit=0"
 tui_stop
@@ -1863,14 +1869,14 @@ teardown
 TEST="TUI: update where only root may write"
 protected; touch "$T/sudo_fails"
 tui_start --repo o/r
-check "does not ask for sudo by itself" tui_wait "Choose Update to install it: that needs sudo here"
+check "does not ask for sudo by itself" tui_wait "Press u to install it: that needs sudo here"
 check "sudo not used" test ! -e "$T/sudo_calls"
-tui_keys '\e[F' '\e[A' "$ENTER"; check "announces sudo" tui_wait "sudo may ask for your password"
+tui_keys u; check "announces sudo" tui_wait "sudo may ask for your password"
 tui_keys "$ENTER"; check "refused: back in the menus with the reason" tui_wait "it was not changed"
 check "the prompt had the normal screen" grep -aq "3 incorrect password attempts" "$T/screen"
 rm "$T/sudo_fails"
 tui_keys "$ENTER"; tui_wait "Browse"
-tui_keys "$ENTER"; tui_wait "Update and restart"
+tui_keys u; tui_wait "Update and restart"
 tui_keys "$ENTER"; check "the new version starts" tui_wait "harden-github 99.0.0"
 check "installed" same "$SCRIPT" "$T/release"
 tui_wait "Browse"
@@ -1883,22 +1889,51 @@ setup; touch "$T/logged_out"
 tui_start
 check "says so and offers the login" tui_wait "Log in now"
 rm "$T/logged_out"
-tui_keys "$DOWN" "$ENTER"; check "try again works" tui_wait "none selected"
+tui_keys "$DOWN" "$ENTER"; check "try again works" tui_wait "Repositories: 0 of 1"
 tui_keys q; tui_wait "exit=0"
 tui_stop
 teardown
 
-TEST="TUI: Ctrl-C stops a job, not the TUI"
+TEST="TUI: a run with failures says so"
+setup
+route GET repos/o/r/private-vulnerability-reporting 500 '{"message":"boom"}'
+tui_start --repo o/r
+tui_wait "Repositories: 1 of 1"
+tui_keys d; check "in the title" tui_wait "Dry run (no changes) for 1 repository: finished with failures"
+tui_keys q; tui_wait "exit=0"
+tui_stop
+teardown
+
+TEST="TUI: filter, mouse"
+setup
+printf 'o/a\tpublic\no/r\tpublic\n' >"$T/repo_list"
+tui_start
+tui_wait "Repositories: 0 of 2"
+tui_keys / r; check "filters while typing" tui_wait "filter: r_"
+tui_keys "$ENTER" +; check "all: only the ones listed" tui_wait "Repositories: 1 of 2"
+tui_keys '\e'; tui_wait "o/a" || true
+tui_keys '\e[<0;6;5M'; check "a click on a repository ticks it" tui_wait "Repositories: 2 of 2"
+tui_keys '\e[<0;6;5m' -; check "none" tui_wait "Repositories: 0 of 2"
+tui_keys '\e[<0;20;2M'; check "a click on the tab opens it" tui_wait "Browse: choose a repository"
+tui_keys 1; check "back to the first tab" tui_wait "▼ Options"
+tui_keys "?"; check "instructions" tui_wait "Every highlighted letter is a key"
+tui_keys q; tui_wait "▼ Options"
+tui_keys q; check "quits" tui_wait "exit=0"
+tui_stop
+check "mouse given back" grep -aqF $'\e[?1000l' "$T/screen"
+teardown
+
+TEST="TUI: stops a job, not the TUI"
 setup
 echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"
 printf 'o/a\no/r\n' >"$T/repo_list"
 tui_start --repo o/a --repo o/r
-tui_wait "[ all 2 repositories "
-tui_keys "$DOWN" "$DOWN" "$DOWN" "$ENTER"; tui_wait "secret_scanning_non_provider_patterns already"
-check "title shows position and estimate" grep -aqE 'Preview \(no changes\) for 2 repositories: 2/2, [0-9]+s left, finish [0-9]+:[0-9]+ [AP]M' "$T/screen"
-tui_keys '\x03'; check "job stopped with its summary" tui_wait "INTERRUPTED while processing: o/r"
+tui_wait "Repositories: 2 of 2"
+tui_keys d; tui_wait "secret_scanning_non_provider_patterns already"
+check "title shows position and estimate" grep -aqE 'Dry run \(no changes\) for 2 repositories: 2/2, [0-9]+s left, finish [0-9]+:[0-9]+ [AP]M' "$T/screen"
+tui_keys u; check "busy: says so" tui_wait "Busy, try again when the job is done"
+tui_keys x; check "job stopped with its summary" tui_wait "INTERRUPTED while processing: o/r"
 check "TUI still there" tui_wait ": stopped"
-tui_keys "$ENTER"; check "back to the main screen" tui_wait "Browse"
 tui_keys q; check "exit 0" tui_wait "exit=0"
 tui_stop
 check "temp dir removed" test -z "$(find "$T" -maxdepth 1 -name 'harden-github.*')"

@@ -37,7 +37,7 @@
 # Every setting is read before it is written, so re-runs make no changes to compliant
 # repositories. See docs/CONFIGURATION.md for details. Run with --help for options.
 
-# Repository steps and TUI jobs are called by name (process_repo, tui_job), which ShellCheck cannot see.
+# Repository steps and TUI jobs are called by name (process_repo, job_start), which ShellCheck cannot see.
 # Subshells get temporary files of their own by changing TMP_DIR and ERR_FILE, on purpose only there.
 # shellcheck disable=SC2317,SC2329,SC2030,SC2031
 set -Eeuo pipefail
@@ -54,7 +54,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.10.0"
+readonly VERSION="1.11.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
@@ -2273,6 +2273,14 @@ declare -rA SETTING_LABEL=(
     [forks]="Workflows from outside forks need approval"
     [pin]="Actions must be pinned to a commit SHA"
 )
+# Their keys in the menus; where there is a flag for it, the same as in FLAG_ROWS.
+declare -rA SETTING_KEY=(
+    [bp_force]=B [bp_delete]=X [bp_admins]=M [require_pr]=R [tags]=P [immutable]=I
+    [secret_scanning]=K [secret_scanning_push_protection]=H [secret_scanning_validity_checks]=Y
+    [secret_scanning_non_provider_patterns]=O [pvr]=V
+    [alerts]=D [updates]=E [malware]=J [dependabot_yml]=G [codeql]=C
+    [ci_push]=S [ci_release]=L [trivy]=T [trivy_weekly]=W [token]=A [approve]=Q [forks]=F [pin]=N
+)
 
 # emit KEY STATE [NOTE] — one result line. STATE: on, off, fixed (on, cannot be turned off here),
 # na (not available), err (could not be read; never shown as off).
@@ -3338,22 +3346,27 @@ run_uninstall() {
 # ---------------------------------------------------------------------------
 # TUI: terminal
 # ---------------------------------------------------------------------------
-# Plain bash and stty. Every screen is drawn as one string: a header with the login on the left and the
-# project address in the top right corner, the content, and a line of key help at the bottom.
-# Changes are made by the same functions as on the command line, in a subshell (tui_job).
+# Plain bash and stty, laid out like podman-audit-tui. Every screen is drawn as one string: the bar, the two
+# tabs, the content, and the keys at the bottom. Lines are put together from pieces with seg; zone makes a
+# piece clickable. Changes are made by the same functions as on the command line, in a subshell (job_start).
 
 TUI_STTY="" ROWS=24 COLS=80 RESIZED=1 KEY="" FRAME="" Y=0
 # Colours, as SGR codes. These are for NO_COLOR; tui_colors sets the others.
-C_GOOD="" C_BAD="" C_WARN="" C_INFO="" C_NOTE="" C_BOX="" C_KEY=""
-C_HEAD=7 C_SELECT=7 C_TITLE=1
-# Bottom right corner of every screen, and its colour. NEWS: lines above the main screen, until used.
-NOTICE="" C_NOTICE=""
-NEWS=()
+C_GOOD="" C_BAD="" C_WARN="" C_INFO="" C_NOTE="" C_EDGE="" C_ON="" C_OFF="" C_ERR=""
+C_KEY=1 C_BAR=7 C_WHO=7 C_LINK="4;7" C_SELECT=7 C_TITLE=1 C_TAB=1 C_LINE="" C_DIM=2 C_FLASH="1;7" C_LIT="1;4"
+C_RUN=7 C_APPLY=7 C_STOP=7 C_BUTTON=7
+# Shown at the right of the tabs, with its colour. TOAST covers NOTICE until TOAST_END.
+NOTICE="" C_NOTICE="" TOAST="" C_TOAST="" TOAST_END=0
+TAB=0                            # tab that is shown; 0 = none yet
+NEWER=0                          # 1 = there is a newer release: lights up the key for Update
+FLASH=""                         # key that was just pressed
 
 # tui_colors — the 16 standard colours only, so that they follow the theme of the terminal.
 tui_colors() {
-    C_GOOD=32 C_BAD=31 C_WARN=33 C_INFO=36 C_NOTE=36 C_BOX=34 C_KEY="1;36"
-    C_HEAD="1;97;44" C_SELECT="30;46" C_TITLE="1;34"
+    C_GOOD=32 C_BAD=31 C_WARN=33 C_INFO=36 C_NOTE=36 C_EDGE=90 C_ON="1;92;100" C_OFF=100 C_ERR="1;91;100"
+    C_KEY="1;33" C_BAR="1;97;44" C_WHO="92;44" C_LINK="4;93;44" C_SELECT="30;46" C_TITLE="1;94" C_TAB="1;36"
+    C_LINE=94 C_DIM=90 C_FLASH="1;30;43" C_LIT="1;97;44"
+    C_RUN="30;46" C_APPLY="30;42" C_STOP="97;41" C_BUTTON="97;100"
 }
 
 # tui_size — read the terminal size; called at start and after SIGWINCH.
@@ -3367,18 +3380,18 @@ tui_size() {
     ((COLS >= 40)) || COLS=40
 }
 
-# tui_enter / tui_leave — take over the screen and give it back exactly as it was.
+# tui_enter / tui_leave — take over the screen (and mouse clicks) and give it back exactly as it was.
 tui_enter() {
     TUI_STTY=$(stty -g)
     TUI_ON=1
     stty -echo -icanon
-    printf '\e[?1049h\e[?25l\e[?7l'
+    printf '\e[?1049h\e[?25l\e[?7l\e[?1000h\e[?1006h'
     RESIZED=1
 }
 tui_leave() {
     ((TUI_ON)) || return 0
     TUI_ON=0
-    printf '\e[0m\e[?7h\e[?25h\e[?1049l'
+    printf '\e[?1006l\e[?1000l\e[0m\e[?7h\e[?25h\e[?1049l'
     stty "$TUI_STTY"
 }
 
@@ -3386,22 +3399,25 @@ tui_leave() {
 # shellcheck disable=SC2317,SC2329  # reached through a trap
 tui_on_int() {
     if [[ -n $CHILD ]]; then
-        kill -TERM -- "-$CHILD" 2>/dev/null || true
+        job_stop
     else
         exit 130
     fi
 }
 
 # tui_key SECONDS — wait for a key and set KEY to its name or character. Returns 1 when none came.
+# A click gives what its zone stands for: a key, or "@item 3" and the like, with CLICKED=1.
+CLICKED=0
 tui_key() {
     local c="" seq="" rc=0
-    KEY=""
+    KEY="" CLICKED=0
     IFS= read -rsn1 -t "$1" c || rc=$?
     ((rc <= 128)) || return 1            # timeout or signal
     ((rc == 0)) || exit 1                # end of file: the terminal is gone
     case $c in
         "") KEY=enter ;;
         " ") KEY=space ;;
+        $'\t') KEY=tab ;;
         $'\x7f' | $'\b') KEY=backspace ;;
         $'\e')
             while IFS= read -rsn1 -t 0.1 c; do
@@ -3414,16 +3430,37 @@ tui_key() {
                 "[B" | OB) KEY=down ;;
                 "[C" | OC) KEY=right ;;
                 "[D" | OD) KEY=left ;;
+                "[Z") KEY=tab ;;
                 "[5~") KEY=pgup ;;
                 "[6~") KEY=pgdn ;;
                 "[H" | OH | "[1~") KEY=home ;;
                 "[F" | OF | "[4~") KEY=end ;;
+                "[15~") KEY=f5 ;;
+                "[<"*) tui_mouse "${seq#"[<"}" ;;
                 *) KEY=none ;;
             esac
             ;;
         [[:cntrl:]]) KEY=none ;;
         *) KEY=$c ;;
     esac
+}
+
+# tui_mouse BUTTON;X;Y(M|m) — for tui_key: a click on a zone, or the wheel.
+tui_mouse() {
+    local z x y x1 x2 zy what
+    KEY=none
+    [[ $1 =~ ^([0-9]+)\;([0-9]+)\;([0-9]+)M$ ]] || return 0
+    x=${BASH_REMATCH[2]} y=${BASH_REMATCH[3]}
+    case ${BASH_REMATCH[1]} in
+        0) ;;
+        64) KEY=wheelup; return 0 ;;
+        65) KEY=wheeldown; return 0 ;;
+        *) return 0 ;;
+    esac
+    for z in "${ZONES[@]}"; do
+        read -r zy x1 x2 what <<<"$z"
+        if ((y == zy && x >= x1 && x <= x2)); then KEY=$what CLICKED=1; fi
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -3440,90 +3477,218 @@ fit() {
     fi
 }
 
-# put TEXT [SGR] — add a line to the frame, cut to the width of the screen.
-put() { put_raw "${2:+$'\e['$2m}${1:0:COLS}${2:+$'\e[0m'}"; }
-
 # paint TEXT SGR — set REPLY to TEXT in that colour; as it is when SGR is empty.
 paint() { REPLY="${2:+$'\e['$2m}$1${2:+$'\e[0m'}"; }
 
-# put_top LINE — add a line above a list, coloured by what it says.
-put_top() {
-    local sgr=""
-    case $1 in
-        " ✓ "* | "  Turn on: "*) sgr=$C_GOOD ;;
-        "  Turn OFF: "* | *" less secure."*) sgr=$C_BAD ;;
-        " ⚠ "*) sgr=$C_WARN ;;
-        " https://"* | "  https://"*) sgr=$C_INFO ;;
-        " Apply to "* | " Change "* | " Browse: "* | " Repository "* | " Version "* | " This is "*) sgr=$C_TITLE ;;
-    esac
-    put "$1" "$sgr"
-}
-
-# key_help TEXT — set REPLY to a line of key help ("Enter open   Esc back") with the keys coloured.
-key_help() {
-    local rest="$1   " group word keys out=""
-    while [[ -n $rest ]]; do
-        group=${rest%%"   "*} rest=${rest#*"   "} keys=""
-        while [[ -n $group ]]; do
-            word=${group%% *}
-            case $word in
-                ↑↓ | ←→ | Enter | Esc | Space | Ctrl-C | PgUp | PgDn | [a-z/]) ;;
-                *) break ;;
-            esac
-            keys+=${keys:+ }$word
-            [[ $group == *" "* ]] || { group=""; break; }
-            group=${group#* }
-        done
-        [[ -z $keys ]] || paint "$keys" "$C_KEY"
-        out+="${out:+   }${keys:+$REPLY${group:+ }}"
-        [[ -z $group ]] || { paint "$group" 2; out+=$REPLY; }
-    done
-    REPLY=$out
-}
-
-# put_raw LINE — the same for a line that already holds colours and fits.
+# put_raw LINE — add a line to the frame that already holds colours and fits.
 put_raw() {
     Y=$((Y + 1))
     ((Y > ROWS)) || FRAME+=$'\e['"$Y;1H"$'\e[K'"$1"
 }
 
-# frame_begin — start a frame with the header.
-frame_begin() {
-    local link=$PROJECT_URL left=" harden-github $VERSION" gap status=" Not logged in to GitHub"
-    FRAME="" Y=0
-    ((${#left} + ${#link} + 2 <= COLS)) || left=" harden-github"
-    ((${#left} + ${#link} + 1 <= COLS)) || left=""
-    ((${#link} <= COLS)) || link=${link#https://}
-    gap=$((COLS - ${#left} - ${#link}))
-    ((gap >= 0)) || gap=0
-    printf -v gap '%*s' "$gap" ''
-    put "$left$gap$link" "$C_HEAD"
-    [[ -z $LOGIN ]] || status=" Logged in to ${GH_HOST:-github.com} as $LOGIN"
-    status=${status:0:COLS}
-    if [[ -n $LOGIN ]]; then paint "$status" 2; else paint "$status" "${C_WARN:-2}"; fi
-    if ((DRY_RUN)); then
-        gap="   DRY RUN: nothing will be changed"
-        gap=${gap:0:COLS - ${#status}} status=$REPLY
-        paint "$gap" "${C_WARN:-2}"
-        REPLY=$status$REPLY
-    fi
+# put TEXT [SGR] — the same for plain text, cut to the width of the screen.
+put() {
+    paint "${1:0:COLS}" "${2-}"
     put_raw "$REPLY"
-    put ""
 }
 
-# frame_end HELP — clear what is left, add the key help, NOTICE if there is room, and show the frame.
+# A line in the making: its text with colours, its visible length, and where it has to end.
+LINE="" LEN=0 LINE_END=80
+# Clickable places on the screen: "Y X1 X2 KEY". Those of the line in the making get their Y from line_put.
+ZONES=() LINE_ZONES=()
+
+line_new() { LINE="" LEN=0 LINE_END=$COLS LINE_ZONES=(); }
+
+# seg TEXT [SGR] — append a piece to the line; what goes past LINE_END is cut.
+seg() {
+    local text=$1
+    ((LEN + ${#text} <= LINE_END)) || text=${text:0:LINE_END > LEN ? LINE_END - LEN : 0}
+    [[ -n $text ]] || return 0
+    LEN=$((LEN + ${#text}))
+    LINE+="${2:+$'\e['$2m}$text${2:+$'\e[0m'}"
+}
+
+# seg_to COLUMN [SGR] — fill up with spaces to that column.
+seg_to() {
+    local gap
+    ((LEN < $1)) || return 0
+    printf -v gap '%*s' "$(($1 - LEN))" ''
+    seg "$gap" "${2-}"
+}
+
+# zone START KEY — a click on the line from column START (as LEN was) to here is the same as KEY.
+zone() { ((LEN <= $1)) || LINE_ZONES+=("$(($1 + 1)) $LEN $2"); }
+
+# line_put — add the finished line to the frame.
+line_put() {
+    local z
+    for z in "${LINE_ZONES[@]}"; do ZONES+=("$((Y + 1)) $z"); done
+    put_raw "$LINE"
+}
+
+# seg_box STATE — a checkbox in the style of podman-audit-tui.
+seg_box() {
+    local mark=" " sgr=$C_OFF
+    case $1 in
+        on | fixed) mark=X sgr=$C_ON ;;
+        na) mark="-" ;;
+        err) mark="?" sgr=$C_ERR ;;
+    esac
+    seg "▐" "$C_EDGE"
+    seg "$mark" "$sgr"
+    seg "▌" "$C_EDGE"
+}
+
+# seg_key KEY LABEL [off|on] — a key with what it does; gray if nothing right now, lit if it needs attention.
+# Set FLASH for a moment after it was pressed.
+seg_key() {
+    local start=$LEN name
+    key_name "$1"
+    name=$REPLY
+    if [[ $FLASH == "$name" && -n $FLASH ]]; then
+        seg " $1 $2 " "$C_FLASH"
+    elif [[ ${3-} == off ]]; then
+        seg " $1 $2 " "$C_DIM"
+    elif [[ ${3-} == on ]]; then
+        seg " $1 $2 " "$C_LIT"
+    else
+        seg " "
+        seg "$1" "$C_KEY"
+        seg " $2 "
+    fi
+    zone "$start" "$name"
+}
+
+# seg_button KEY LABEL SGR [off] — the same as a button.
+seg_button() {
+    local start=$LEN sgr=$3
+    [[ ${4-} != off ]] || sgr=$C_DIM
+    seg " " "$sgr"
+    seg "$1" "${sgr:+$sgr;}1;4"
+    seg " $2 " "$sgr"
+    zone "$start" "$1"
+    seg " "
+}
+
+# key_name SHOWN — set REPLY to what tui_key calls the key that is shown as SHOWN.
+key_name() {
+    case $1 in
+        Enter | Esc | Space | Tab | F5) REPLY=${1,,} ;;
+        *) REPLY=$1 ;;
+    esac
+}
+
+# line_colour LINE — set REPLY to the colour of a line of output or of text above a list.
+line_colour() {
+    REPLY=""
+    case $1 in
+        "  ✓"* | " ✓ "* | "  [x]"* | "  Turn on: "*) REPLY=$C_GOOD ;;
+        "  ✗"* | "  [?]"* | "  Turn OFF: "* | *" less secure."*) REPLY=$C_BAD ;;
+        "  ⚠"* | " ⚠ "*) REPLY=$C_WARN ;;
+        "  →"* | " https://"* | "  https://"* | "["*"] elapsed "* | "Plan"*) REPLY=$C_INFO ;;
+        "  ↳"*) REPLY=4 ;;
+        "    [dry-run]"* | "    | "*) REPLY=$C_DIM ;;
+        "--- "* | " Apply to "* | " Change "* | " Browse: "* | " Repository "* | " Version "* | " This is "*)
+            REPLY=$C_TITLE ;;
+    esac
+}
+
+# toast TEXT [SGR] — a short answer at the top right, for a few seconds.
+toast() { TOAST=$1 C_TOAST=${2-$C_WARN} TOAST_END=$((SECONDS + 4)); }
+
+# frame_begin — start a frame with the bar and the tabs.
+frame_begin() {
+    local start end text sgr i name link="GitHub ↗"
+    FRAME="" Y=0 ZONES=()
+    line_new
+    LINE_END=$((COLS - ${#link} - 2))
+    seg " harden-github $VERSION  " "$C_BAR"
+    if [[ -n $LOGIN ]]; then
+        seg "Logged in to ${GH_HOST:-github.com} as $LOGIN  " "$C_WHO"
+    else
+        seg "Not logged in to GitHub  " "$C_BAR"
+    fi
+    ((!DRY_RUN)) || seg "DRY RUN: nothing will be changed" "$C_FLASH"
+    LINE_END=$COLS
+    seg_to "$((COLS - ${#link} - 1))" "$C_BAR"
+    # OSC 8: terminals that know it make this a link.
+    start=$LEN
+    LINE+=$'\e]8;;'"$PROJECT_URL"$'\e\\'
+    seg "$link" "$C_LINK"
+    LINE+=$'\e]8;;\e\\'
+    zone "$start" "@link"
+    seg " " "$C_BAR"
+    line_put
+
+    line_new
+    if ((TAB == 0)); then
+        text="" end=0
+    else
+        i=0
+        for name in Harden Browse; do
+            i=$((i + 1)) start=$LEN
+            seg "  "
+            seg "$i" "$C_KEY"
+            if ((i == TAB)); then seg " $name  " "$C_TAB"; else seg " $name  "; fi
+            zone "$start" "$i"
+            if ((i == TAB)); then text=$start end=$LEN; fi
+            ((i == 2)) || seg "│" "$C_DIM"
+        done
+    fi
+    start=$text text=$NOTICE sgr=$C_NOTICE
+    [[ -z $TOAST ]] || { text=$TOAST sgr=$C_TOAST; }
+    text=${text:0:COLS > LEN + 3 ? COLS - LEN - 3 : 0}
+    seg_to "$((COLS - ${#text} - 1))"
+    seg "$text" "$sgr"
+    line_put
+
+    line_new
+    if ((end)); then
+        printf -v text '%*s' "$start" ''
+        seg "${text// /─}" "$C_DIM"
+        printf -v text '%*s' "$((end - start))" ''
+        seg "${text// /━}" "$C_TAB"
+    fi
+    printf -v text '%*s' "$((COLS - LEN))" ''
+    seg "${text// /─}" "$C_DIM"
+    line_put
+}
+
+# key_help TEXT — append key help ("Enter open   Esc back") to the line, with clickable, coloured keys.
+key_help() {
+    local rest="$1   " group word start names
+    while [[ -n $rest ]]; do
+        group=${rest%%"   "*} rest=${rest#*"   "}
+        start=$LEN names=""
+        while [[ -n $group ]]; do
+            word=${group%% *}
+            case $word in
+                ↑↓ | ←→ | Enter | Esc | Space | Tab | F5 | Ctrl-C | PgUp | PgDn | [a-z0-9/?]) ;;
+                *) break ;;
+            esac
+            seg "$word" "$C_KEY"
+            seg " "
+            names+=" $word"
+            [[ $group == *" "* ]] || { group=""; break; }
+            group=${group#* }
+        done
+        [[ -z $group ]] || seg "$group"
+        case ${names# } in
+            "" | ↑↓* | ←→ | Ctrl-C | PgUp*) ;;
+            *) key_name "${names##* }"; zone "$start" "$REPLY" ;;
+        esac
+        seg "   "
+    done
+}
+
+# frame_end [HELP] — clear what is left, add the key help and show the frame.
 frame_end() {
-    local help=" ${1:0:COLS - 1}" gap
-    gap=$((COLS - ${#help} - ${#NOTICE} - 1))
     while ((Y < ROWS - 1)); do put ""; done
     Y=$((ROWS - 1))
-    key_help "${help# }"
-    help=" $REPLY"
-    if [[ -n $NOTICE ]] && ((gap >= 2)); then
-        paint "$NOTICE" "$C_NOTICE"
-        printf -v help '%s%*s%s' "$help" "$gap" '' "$REPLY"
-    fi
-    put_raw "$help"
+    line_new
+    seg " "
+    key_help "${1-}"
+    line_put
     printf '%s' "$FRAME"
 }
 
@@ -3533,28 +3698,64 @@ tui_message() {
     frame_begin
     local line
     for line in "$@"; do put " $line"; done
-    frame_end ""
+    frame_end
+}
+
+# tui_idle — nothing was typed: end a flash or a toast that is due. Returns 1 when there was nothing to end.
+tui_idle() {
+    local changed=1
+    if [[ -n $FLASH ]]; then FLASH="" changed=0; fi
+    if [[ -n $TOAST ]] && ((SECONDS >= TOAST_END)); then TOAST="" changed=0; fi
+    return "$changed"
+}
+
+# open_link URL — in the browser of this desktop, or copied (over SSH).
+open_link() {
+    if [[ -n ${WAYLAND_DISPLAY-}${DISPLAY-} && -z ${SSH_CONNECTION-} ]] && command -v xdg-open >/dev/null; then
+        (xdg-open "$1" </dev/null >/dev/null 2>&1 &)
+        toast "Opening the link" "$C_GOOD"
+    else
+        copy_text <<<"$1"
+        toast "Link copied" "$C_GOOD"
+    fi
+}
+
+# copy_text — copy stdin with the tool of this desktop. Without one, ask the terminal (OSC 52); some ignore
+# that, and none of them says so. Returns 1 in that case.
+copy_text() {
+    local text
+    text=$(cat)
+    if [[ -n ${WAYLAND_DISPLAY-} ]] && command -v wl-copy >/dev/null; then
+        if wl-copy >/dev/null 2>&1 <<<"$text"; then return 0; fi
+    elif [[ -n ${DISPLAY-} ]] && command -v xclip >/dev/null; then
+        if xclip -selection clipboard >/dev/null 2>&1 <<<"$text"; then return 0; fi
+    elif [[ -n ${DISPLAY-} ]] && command -v xsel >/dev/null; then
+        if xsel --input --clipboard >/dev/null 2>&1 <<<"$text"; then return 0; fi
+    fi
+    printf '\e]52;c;%s\a' "$(base64 <<<"$text" | tr -d '\n')"
+    return 1
 }
 
 # ---------------------------------------------------------------------------
-# TUI: list widget (menus, dropdowns, checkboxes)
+# TUI: list widget (questions, repositories and settings in Browse)
 # ---------------------------------------------------------------------------
-# Input:  L_ITEMS   labels; an empty one is a blank line that cannot be selected
+# Input:  L_ITEMS   labels
 #         L_NOTES   text to the right of the label
-#         L_STATE   per item "" (plain) or a state for state_box; space switches on and off
+#         L_KEYS    per item the key that chooses it: like Space for items with a state, else like Enter
+#         L_STATE   per item "" (plain) or a state for seg_box; space switches on and off
 #         L_WAS     state before the user's changes; a different L_STATE is marked with *
 #         L_GROUP   items with the same non-empty group exclude each other
 #         L_TOP     lines above the list; L_HELP key help; L_CUR index of the selected item
-#         L_BOX     1 = draw as an open dropdown, with / to filter
+#         L_BOX     1 = draw a frame around it, with / to filter
 #         L_DETAIL  1 = repeat the note of the selected item in full below the list
 # Output: L_KEY     the key that ended it (enter, esc or one of the KEYS); L_CUR; L_STATE
-L_ITEMS=() L_NOTES=() L_STATE=() L_WAS=() L_GROUP=() L_TOP=()
+L_ITEMS=() L_NOTES=() L_KEYS=() L_STATE=() L_WAS=() L_GROUP=() L_TOP=()
 L_HELP="" L_CUR=0 L_BOX=0 L_DETAIL=0 L_KEY="" L_FILTER="" L_TYPING=0
 L_SHOWN=() L_POS=0 L_OFF=0
 
 # list_reset — empty the widget before a screen fills it.
 list_reset() {
-    L_ITEMS=() L_NOTES=() L_STATE=() L_WAS=() L_GROUP=() L_TOP=()
+    L_ITEMS=() L_NOTES=() L_KEYS=() L_STATE=() L_WAS=() L_GROUP=() L_TOP=()
     L_HELP="" L_CUR=0 L_BOX=0 L_DETAIL=0 L_FILTER="" L_TYPING=0
 }
 
@@ -3570,69 +3771,47 @@ list_show() {
     done
 }
 
-# list_move DELTA — move the selection, stepping over blank lines.
+# list_move DELTA — move the selection.
 list_move() {
-    local n=${#L_SHOWN[@]} step=1
-    ((n > 0)) || return 0
-    (($1 >= 0)) || step=-1
+    local n=${#L_SHOWN[@]}
     L_POS=$((L_POS + $1))
-    ((L_POS >= 0)) || L_POS=0
     ((L_POS < n)) || L_POS=$((n - 1))
-    while [[ -z ${L_ITEMS[L_SHOWN[L_POS]]} ]] && ((L_POS + step >= 0 && L_POS + step < n)); do
-        L_POS=$((L_POS + step))
-    done
+    ((L_POS >= 0)) || L_POS=0
 }
 
-# list_toggle INDEX [STATE] — switch an item; on, off and nothing else can change.
+# list_toggle INDEX — switch an item; on, off and nothing else can change.
 list_toggle() {
-    local i=$1 j new=${2-}
-    [[ ${L_STATE[i]-} == on || ${L_STATE[i]-} == off ]] || return 0
-    if [[ -z $new ]]; then
-        new=on
-        [[ ${L_STATE[i]} == off ]] || new=off
-    fi
-    L_STATE[i]=$new
-    [[ $new == on && -n ${L_GROUP[i]-} ]] || return 0
+    local i=$1 j
+    case ${L_STATE[i]-} in
+        on) L_STATE[i]=off; return 0 ;;
+        off) L_STATE[i]=on ;;
+        *) toast "This cannot be changed from here"; return 0 ;;
+    esac
+    [[ -n ${L_GROUP[i]-} ]] || return 0
     for ((j = 0; j < ${#L_ITEMS[@]}; j++)); do
         if ((j != i)) && [[ ${L_GROUP[j]-} == "${L_GROUP[i]}" && ${L_STATE[j]-} == on ]]; then L_STATE[j]=off; fi
     done
 }
 
-# list_all — in a filterable list: switch everything shown on, or off when it is on already.
-list_all() {
-    local i new=off
-    for i in "${L_SHOWN[@]}"; do [[ ${L_STATE[i]} != off ]] || new=on; done
-    for i in "${L_SHOWN[@]}"; do list_toggle "$i" "$new"; done
-}
-
-# paint_mark MARK — for list_draw: colour the box of an item that is on.
-paint_mark() {
-    local note=$REPLY
-    paint "$1" "$C_GOOD"
-    mark=$REPLY REPLY=$note
-}
-
 # list_draw — one frame of the widget.
 list_draw() {
-    local n=${#L_SHOWN[@]} i idx rows room width=$((COLS - 2)) left=" " right="" text mark sgr label=0 title bar edge head
+    local n=${#L_SHOWN[@]} i idx rows room width=$((COLS - 2)) text sgr label=0 title bar start state key
     frame_begin
     room=$((ROWS - Y - 5 - 2 * L_BOX))
     for ((i = 0; i < ${#L_TOP[@]}; i++)); do
         if ((i == room - 1 && ${#L_TOP[@]} > room)); then put " …"; break; fi
-        put_top "${L_TOP[i]}"
+        line_colour "${L_TOP[i]}"
+        put "${L_TOP[i]}" "$REPLY"
     done
     rows=$((ROWS - Y - 1 - 2 * L_BOX - 3 * L_DETAIL))
     if ((L_BOX)); then
-        width=$((COLS - 8)) left="    │" right="│"
+        width=$((COLS - 4))
         title=""
         [[ -z $L_FILTER ]] || title=" filter: $L_FILTER "
         ((!L_TYPING)) || title=" filter: ${L_FILTER}_ "
         title=${title:0:width - 1}
         printf -v bar '%*s' "$((width - ${#title}))" ''
-        paint "┌$title${bar// /─}┐" "$C_BOX"
-        put_raw "    $REPLY"
-        paint "│" "$C_BOX"
-        left="    $REPLY" right=$REPLY
+        put " ╭$title${bar// /─}╮" "$C_LINE"
         ((rows <= n)) || rows=$((n > 0 ? n : 1))
     fi
     if ((L_POS < L_OFF)); then L_OFF=$L_POS; fi
@@ -3643,42 +3822,45 @@ list_draw() {
         ((${#L_ITEMS[idx]} <= label)) || label=${#L_ITEMS[idx]}
     done
     ((label <= width * 3 / 4)) || label=$((width * 3 / 4))
-    if ((n == 0)); then
-        fit "   nothing matches" "$width"
-        put_raw "$left$REPLY$right"
-    fi
-    for ((i = L_OFF; i < n && i < L_OFF + rows; i++)); do
-        idx=${L_SHOWN[i]} mark="" sgr="" edge=0
-        if [[ -n ${L_STATE[idx]-} ]]; then
-            state_box "${L_STATE[idx]}"
-            mark="$REPLY "
-            case ${L_STATE[idx]} in on | off) ;; err) sgr=${C_BAD:-2} ;; *) sgr=2 ;; esac
+    for ((i = L_OFF; i < (n ? n : 1) && i < L_OFF + rows; i++)); do
+        line_new
+        seg " "
+        if ((L_BOX)); then seg "│" "$C_LINE"; LINE_END=$((COLS - 2)); fi
+        start=$LEN
+        if ((n == 0)); then
+            seg "  nothing matches" "$C_DIM"
+        else
+            idx=${L_SHOWN[i]} sgr="" key=$C_KEY
+            state=${L_STATE[idx]-} text=${L_NOTES[idx]-}
+            case $state in "" | on | off) ;; err) sgr=${C_BAD:-2} ;; *) sgr=$C_DIM ;; esac
+            if [[ -n ${L_WAS[idx]-} && ${L_WAS[idx]} != "$state" ]]; then
+                sgr=${C_WARN:-1} text="will be turned $state"
+                title="* "
+            else
+                title="  "
+            fi
+            if ((i == L_POS)); then sgr=$C_SELECT key=$C_SELECT bar="> "; else bar="  "; fi
+            seg "$bar" "$sgr"
+            ((${#L_WAS[@]} == 0)) || seg "$title" "$sgr"
+            if [[ -n ${L_KEYS[idx]-} ]]; then seg "${L_KEYS[idx]}" "$key"; seg " " "$sgr"; fi
+            if [[ -n $state ]]; then seg_box "$state"; seg " " "$sgr"; fi
+            fit "${L_ITEMS[idx]}" "$label"
+            seg "$REPLY  " "$sgr"
+            ((LEN + ${#text} <= LINE_END)) || text="${text:0:LINE_END > LEN ? LINE_END - LEN - 1 : 0}…"
+            seg "$text" "${sgr:-$C_NOTE}"
+            [[ $sgr != "$C_SELECT" ]] || seg_to "$LINE_END" "$sgr"
+            zone "$start" "@item $i"
         fi
-        fit "${L_ITEMS[idx]}" "$label"
-        text="$mark$REPLY  ${L_NOTES[idx]-}"
-        if [[ -n ${L_WAS[idx]-} && ${L_WAS[idx]} != "${L_STATE[idx]-}" ]]; then
-            text="* $mark$REPLY  will be turned ${L_STATE[idx]}" sgr=${C_WARN:-1}
-        elif ((${#L_WAS[@]})); then
-            text="  $text" edge=2
+        if ((L_BOX)); then
+            seg_to "$LINE_END"
+            LINE_END=$COLS
+            seg "│" "$C_LINE"
         fi
-        if ((i == L_POS)); then text="> $text" sgr=$C_SELECT; else text="  $text"; fi
-        [[ -n ${L_ITEMS[idx]} ]] || text=""
-        fit "$text" "$width"
-        if [[ -z $sgr && -n $text ]]; then
-            # Neither selected, changed nor fixed: the box and the note get colours of their own.
-            edge=$((edge + 2)) text=$REPLY
-            head=${text:edge + ${#mark}:label + 2}
-            paint "${text:edge + ${#mark} + label + 2}" "$C_NOTE"
-            text=${text:0:edge}
-            [[ ${L_STATE[idx]-} != on ]] || paint_mark "$mark"
-            REPLY=$text$mark$head$REPLY
-        fi
-        put_raw "$left${sgr:+$'\e['${sgr}m}$REPLY${sgr:+$'\e[0m'}$right"
+        line_put
     done
     if ((L_BOX)); then
         printf -v bar '%*s' "$width" ''
-        paint "└${bar// /─}┘" "$C_BOX"
-        put_raw "    $REPLY"
+        put " ╰${bar// /─}╯" "$C_LINE"
     fi
     if ((L_DETAIL)); then
         # An address goes on a line of its own, so that terminals recognise it as a link.
@@ -3700,15 +3882,17 @@ tui_list() {
     local draw=1 i
     L_OFF=0
     list_show
-    list_move 0
     while :; do
         if ((RESIZED)); then tui_size; draw=1; fi
         L_CUR=${L_SHOWN[L_POS]-0}
         ((!draw)) || list_draw
         draw=0
-        tui_key 0.5 || continue
+        if ! tui_key 0.5; then
+            if tui_idle; then draw=1; fi
+            continue
+        fi
         draw=1
-        if ((L_TYPING)); then
+        if ((L_TYPING && !CLICKED)); then
             case $KEY in
                 enter) L_TYPING=0; continue ;;
                 esc) L_TYPING=0 L_FILTER=""; list_show; continue ;;
@@ -3717,17 +3901,32 @@ tui_list() {
                 ?) L_FILTER+=$KEY; list_show; continue ;;
             esac
         fi
+        case $KEY in
+            "@link") open_link "$PROJECT_URL"; continue ;;
+            "@item "*)
+                L_POS=${KEY#* } KEY=enter
+                [[ -z ${L_STATE[L_SHOWN[L_POS]]-} ]] || KEY=space
+                ;;
+            ?)
+                for ((i = 0; i < ${#L_KEYS[@]}; i++)); do
+                    [[ -n ${L_KEYS[i]} && ${L_KEYS[i]} == "$KEY" ]] || continue
+                    L_FILTER="" L_CUR=$i KEY=enter
+                    list_show
+                    [[ -z ${L_STATE[i]-} ]] || KEY=space
+                    break
+                done
+                ;;
+        esac
         L_CUR=${L_SHOWN[L_POS]-0} L_KEY=$KEY
         [[ " ${1-} " != *" $KEY "* ]] || return 0
         case $KEY in
-            up) list_move -1 ;;
-            down) list_move 1 ;;
+            up | wheelup) list_move -1 ;;
+            down | wheeldown) list_move 1 ;;
             pgup) list_move -10 ;;
             pgdn) list_move 10 ;;
             home) list_move -99999 ;;
             end) list_move 99999 ;;
-            space) if ((${#L_SHOWN[@]})); then list_toggle "$L_CUR"; fi ;;
-            a) ((!L_BOX || ${#L_STATE[@]} == 0)) || list_all ;;
+            space) if ((${#L_SHOWN[@]} && ${#L_STATE[@]})); then list_toggle "$L_CUR"; fi ;;
             /) ((!L_BOX)) || L_TYPING=1 ;;
             enter) ((${#L_SHOWN[@]} == 0)) || return 0 ;;
             esc) return 0 ;;
@@ -3735,14 +3934,14 @@ tui_list() {
     done
 }
 
-# tui_choose DEFAULT CHOICE... — show the lines in L_TOP and a menu; REPLY is the chosen index, or
-# empty after esc.
+# tui_choose DEFAULT "KEY|CHOICE"... — show the lines in L_TOP and the choices; REPLY is the chosen index,
+# or empty after esc.
 tui_choose() {
-    local lines=("${L_TOP[@]}")
+    local lines=("${L_TOP[@]}") choice
     list_reset
-    L_TOP=("${lines[@]}" "") L_CUR=$1 L_HELP="↑↓ move   Enter choose   Esc back"
+    L_TOP=("${lines[@]}" "") L_CUR=$1 L_HELP="press the letter of your choice   ↑↓ move   Enter choose   Esc back"
     shift
-    L_ITEMS=("$@")
+    for choice in "$@"; do L_KEYS+=("${choice%%|*}") L_ITEMS+=("${choice#*|}"); done
     tui_list
     REPLY=$L_CUR
     [[ $L_KEY == enter ]] || REPLY=""
@@ -3752,31 +3951,44 @@ tui_choose() {
 # paths). REPLY is the answer.
 tui_prompt() {
     stty "$TUI_STTY"
-    printf '\e[%d;1H\e[J\e[?25h\e[?7h %s\n' "$((ROWS - 1))" "$1"
+    printf '\e[?1000l\e[%d;1H\e[J\e[?25h\e[?7h %s\n' "$((ROWS - 1))" "$1"
     IFS= read -rei "$2" -p " > " REPLY || REPLY=$2
     stty -echo -icanon
-    printf '\e[?25l\e[?7l'
+    printf '\e[?25l\e[?7l\e[?1000h'
+    RESIZED=1                            # the prompt has scrolled the screen
 }
 
 # ---------------------------------------------------------------------------
 # TUI: running a job
 # ---------------------------------------------------------------------------
-JOB_LINES=() JOB_VIEW=() JOB_FD="" JOB_PART=""
+# One job at a time. Its output stays until the next one: JOB_LINES as written, JOB_VIEW wrapped at OUT_WIDTH.
+JOB_LINES=() JOB_VIEW=() JOB_FD="" JOB_PART="" JOB_LOG=""
+JOB_TITLE="" JOB_TOTAL=0 JOB_RC="" JOB_BEGIN=0 JOB_TOOK=0 JOB_STOPPING=0
+JOB_AT=0 JOB_ETA=""                      # repository it is at, and the estimate
+OUT_WIDTH=0 OUT_ROWS=1 OUT_TOP=0 OUT_FOLLOW=1
 
-# job_wrap LINE — add a line of output to the view, wrapped at the width of the screen. An address that
-# would be cut in two goes on its own line, so that terminals still recognise it as a link.
+# job_wrap LINE — add a line of output to the view, wrapped at OUT_WIDTH. An address that would be cut in
+# two goes on its own line, so that terminals still recognise it as a link.
 job_wrap() {
-    local text=$1 width=$((COLS - 2)) url
-    if ((${#text} > width)) && [[ $text =~ ^(.*[^ ].*)(https://[^ ]+)$ ]] && url=${BASH_REMATCH[2]} &&
-        ((${#url} + 6 <= width)); then
+    local text=$1 url
+    if ((${#text} > OUT_WIDTH)) && [[ $text =~ ^(.*[^ ].*)(https://[^ ]+)$ ]] && url=${BASH_REMATCH[2]} &&
+        ((${#url} + 6 <= OUT_WIDTH)); then
         job_wrap "${BASH_REMATCH[1]}"
         text="      $url"
     fi
-    while ((${#text} > width)); do
-        JOB_VIEW+=("${text:0:width}")
-        text="      ${text:width}"
+    while ((${#text} > OUT_WIDTH)); do
+        JOB_VIEW+=("${text:0:OUT_WIDTH}")
+        text="      ${text:OUT_WIDTH}"
     done
     JOB_VIEW+=("$text")
+}
+
+# job_width WIDTH — wrap the output again if the width has changed.
+job_width() {
+    local line
+    (($1 != OUT_WIDTH)) || return 0
+    OUT_WIDTH=$1 JOB_VIEW=()
+    for line in "${JOB_LINES[@]}"; do job_wrap "$line"; done
 }
 
 # job_read — take over what the job has written since the last call. Returns 1 when that is nothing.
@@ -3789,6 +4001,11 @@ job_read() {
             line=${line//[[:cntrl:]]/}
             JOB_LINES+=("$line")
             job_wrap "$line"
+            if [[ $line == "--- "* ]]; then
+                JOB_AT=$((JOB_AT + 1))
+            elif [[ $line =~ ^\[.*\ time\ left\ (.*),\ est\.\ (finish\ .*)$ ]]; then
+                JOB_ETA=", ${BASH_REMATCH[1]} left, ${BASH_REMATCH[2]}"
+            fi
         else
             JOB_PART+=$line
             break
@@ -3797,117 +4014,268 @@ job_read() {
     return "$got"
 }
 
-# job_draw TITLE OFFSET HELP — show the output from line OFFSET on.
-job_draw() {
-    local i line sgr
-    frame_begin
-    put " $1" "$C_TITLE"
-    for ((i = $2; i < ${#JOB_VIEW[@]} && Y < ROWS - 1; i++)); do
-        line=${JOB_VIEW[i]} sgr=""
-        case $line in
-            "  ✓"* | "  [x]"*) sgr=$C_GOOD ;;
-            "  ✗"* | "  [?]"*) sgr=$C_BAD ;;
-            "  ⚠"*) sgr=$C_WARN ;;
-            "  →"*) sgr=$C_INFO ;;
-            "  ↳"*) sgr=4 ;;
-            "    [dry-run]"* | "    | "*) sgr=2 ;;
-            "--- "*) sgr=$C_TITLE ;;
-            "["*"] elapsed "* | "Plan"*) sgr=$C_INFO ;;
-        esac
-        put " $line" "$sgr"
-    done
-    frame_end "$3"
+# job_show TITLE LINE... — show lines that do not come from a job in the place of its output.
+job_show() {
+    JOB_TITLE=$1 JOB_RC=0 JOB_TOTAL=0 JOB_LOG="$TMP_DIR/job.log" OUT_TOP=0 OUT_FOLLOW=0
+    shift
+    JOB_LINES=("$@") JOB_VIEW=() OUT_WIDTH=0
+    printf '%s\n' "$@" >"$JOB_LOG"
 }
 
-# tui_job TITLE TOTAL COMMAND... — run COMMAND with its output on this screen (and in the --output
-# file). It gets a subshell with its own process group, temporary directory and signal handling, just
-# like a run from the command line; TOTAL is the number of repositories, for the progress display.
-tui_job() {
-    local title=$1 total=$2 log="$TMP_DIR/job.log" rc="" top=0 follow=1 room state line draw=1 help current eta
+# job_start TITLE TOTAL COMMAND... — run COMMAND with its output in JOB_LINES (and in the --output file). It
+# gets a subshell with its own process group, temporary directory and signal handling, just like a run from
+# the command line; TOTAL is the number of repositories, for the progress display.
+job_start() {
+    JOB_TITLE=$1 JOB_TOTAL=$2 JOB_LOG="$TMP_DIR/job.log" JOB_RC="" JOB_BEGIN=$SECONDS JOB_STOPPING=0
+    JOB_AT=0 JOB_ETA=""
     shift 2
-    : >"$log"
-    JOB_LINES=() JOB_VIEW=() JOB_PART=""
+    : >"$JOB_LOG"
+    JOB_LINES=() JOB_VIEW=() JOB_PART="" OUT_TOP=0 OUT_FOLLOW=1
     set -m
     (
         set +m
         TUI_ON=0 CHILD="" LC_ALL=C SUMMARY_DONE=0
-        exec >"$log" 2>&1 </dev/null
+        exec >"$JOB_LOG" 2>&1 </dev/null
         TMP_DIR=$(mktemp -d "$TMP_DIR/job.XXXXXX")
         ERR_FILE="$TMP_DIR/stderr"
         trap on_exit EXIT
         trap on_signal INT TERM HUP
         trap - WINCH
         [[ -z $OUTPUT ]] || open_output "$OUTPUT"
-        "$@"
+        # Not left to set -e: bash ignores it here when a caller is part of a condition.
+        "$@" || exit 1
         exit 0
     ) &
     CHILD=$!
     set +m
-    exec {JOB_FD}<"$log"
-    while :; do
-        if ((RESIZED)); then
-            tui_size
-            JOB_VIEW=() draw=1
-            for line in "${JOB_LINES[@]}"; do job_wrap "$line"; done
-        fi
-        if job_read; then draw=1; fi
-        if [[ -z $rc ]] && ! kill -0 "$CHILD" 2>/dev/null; then
-            rc=0
-            wait "$CHILD" || rc=$?
-            CHILD="" draw=1
-            continue                     # the last lines may have come after job_read
-        fi
-        room=$((ROWS - 5))
-        if ((follow)); then top=$((${#JOB_VIEW[@]} - room)); fi
-        ((top <= ${#JOB_VIEW[@]} - room)) || top=$((${#JOB_VIEW[@]} - room))
-        ((top >= 0)) || top=0
-        if ((draw)); then
-            current=0 eta=""
-            for line in "${JOB_LINES[@]}"; do
-                [[ $line != "--- "* ]] || current=$((current + 1))
-                [[ ! $line =~ ^\[.*\ time\ left\ (.*),\ est\.\ (finish\ .*)$ ]] ||
-                    eta=", ${BASH_REMATCH[1]} left, ${BASH_REMATCH[2]}"
-            done
-            case $rc in
-                "") state="$current/$total$eta" ;;
-                0) state="done" ;;
-                130) state="stopped" ;;
-                *) state="finished with failures" ;;
-            esac
-            help="Ctrl-C stop   ↑↓ PgUp PgDn scroll"
-            [[ -z $rc ]] || help="Enter back   s save to text file   ↑↓ PgUp PgDn scroll"
-            job_draw "$title: $state" "$top" "$help"
-            draw=0
-        fi
-        tui_key "$([[ -n $rc ]] && echo 0.5 || echo 0.1)" || continue
-        draw=1
-        case $KEY in
-            up) top=$((top > 0 ? top - 1 : 0)) follow=0 ;;
-            down) top=$((top + 1)) follow=0 ;;
-            pgup) top=$((top > room ? top - room : 0)) follow=0 ;;
-            pgdn) top=$((top + room)) follow=0 ;;
-            home) top=0 follow=0 ;;
-            end) follow=1 ;;
-            s)
-                if [[ -n $rc ]]; then
-                    if job_save "$log"; then title="$title, saved to $OUTPUT_FILE"; fi
-                    RESIZED=1            # the prompt has scrolled the screen
-                fi
-                ;;
-            enter | esc | q) [[ -z $rc ]] || break ;;
-        esac
-    done
-    exec {JOB_FD}<&-
+    exec {JOB_FD}<"$JOB_LOG"
 }
 
-# job_save LOG — ask for a file and append the output of the finished job to it.
+# job_poll — follow the running job, if there is one. Returns 1 when nothing has changed.
+job_poll() {
+    local changed=1
+    [[ -n $CHILD ]] || return 1
+    if job_read; then changed=0; fi
+    if ! kill -0 "$CHILD" 2>/dev/null; then
+        JOB_RC=0 changed=0
+        wait "$CHILD" || JOB_RC=$?
+        CHILD="" JOB_TOOK=$((SECONDS - JOB_BEGIN))
+        while job_read; do :; done       # the last lines may have come after the first job_read
+        exec {JOB_FD}<&-
+    fi
+    return "$changed"
+}
+
+# job_stop — stop the job; it gets time for its summary. Never SIGKILL: the repository being processed has a
+# process group of its own, which only the job itself can stop.
+job_stop() {
+    [[ -n $CHILD ]] || return 0
+    JOB_STOPPING=1
+    kill -TERM -- "-$CHILD" 2>/dev/null || true
+}
+
+# job_state — set REPLY to the title with how far the job is.
+job_state() {
+    REPLY=$JOB_TITLE
+    ((JOB_TOTAL)) || return 0
+    case $JOB_RC in
+        "") REPLY+=": $JOB_AT/$JOB_TOTAL$JOB_ETA" ;;
+        0) REPLY+=": done" ;;
+        130) REPLY+=": stopped" ;;
+        *) REPLY+=": finished with failures" ;;
+    esac
+}
+
+# job_title — add the title, in the colour of the result, with a bar while the job runs.
+job_title() {
+    local sgr=$C_TITLE bar filled
+    job_state
+    case $JOB_RC in "") ;; 0) sgr=${C_GOOD:-1} ;; 130) sgr=${C_WARN:-1} ;; *) sgr=${C_BAD:-1} ;; esac
+    seg "$REPLY  " "$sgr"
+    if [[ -z $JOB_RC ]] && ((LEN + 21 < LINE_END)); then
+        filled=$((JOB_AT > 0 ? 20 * (JOB_AT - 1) / JOB_TOTAL : 0))
+        printf -v bar '%20s' ''
+        bar=${bar// /━}
+        seg "${bar:0:filled}" "${C_GOOD:-1}"
+        seg "${bar:filled}" "$C_DIM"
+    fi
+}
+
+# out_line N — add line N of the visible output.
+out_line() {
+    local line=${JOB_VIEW[OUT_TOP + $1]-}
+    [[ -n $line ]] || return 0
+    line_colour "$line"
+    seg "$line" "$REPLY"
+}
+
+# out_scroll [DELTA] — move the visible part of the output, or keep it in range and at the end while following.
+out_scroll() {
+    local last=$((${#JOB_VIEW[@]} - OUT_ROWS))
+    ((last >= 0)) || last=0
+    if (($# == 0)); then
+        ((!OUT_FOLLOW)) || OUT_TOP=$last
+    else
+        OUT_TOP=$((OUT_TOP + $1))
+    fi
+    ((OUT_TOP <= last)) || OUT_TOP=$last
+    ((OUT_TOP >= 0)) || OUT_TOP=0
+    (($# == 0)) || OUT_FOLLOW=$((OUT_TOP == last))
+}
+
+# out_key — the keys that work wherever output is shown: scroll, stop, copy, save, plain view. Returns 1 when
+# KEY is not one of them.
+out_key() {
+    case $KEY in
+        pgup) out_scroll "-$OUT_ROWS" ;;
+        pgdn) out_scroll "$OUT_ROWS" ;;
+        home) out_scroll -999999 ;;
+        end) out_scroll 999999 ;;
+        wheelup) out_scroll -3 ;;
+        wheeldown) out_scroll 3 ;;
+        x) job_stop ;;
+        c)
+            if copy_text <"$JOB_LOG"; then
+                toast "Copied ${#JOB_LINES[@]} lines" "$C_GOOD"
+            else
+                toast "Copied ${#JOB_LINES[@]} lines. Nothing to paste? Use Plain view (p)" "$C_GOOD"
+            fi
+            ;;
+        s) job_save ;;
+        p) job_plain ;;
+        *) return 1 ;;
+    esac
+}
+
+# tui_job TITLE TOTAL COMMAND... — a job on a screen of its own, until the user goes back.
+tui_job() {
+    local draw=1 i help
+    job_start "$@"
+    while :; do
+        if ((RESIZED)); then tui_size; draw=1; fi
+        job_width "$((COLS - 2))"
+        if job_poll; then draw=1; fi
+        if ((draw)); then
+            OUT_ROWS=$((ROWS - 5)) draw=0
+            out_scroll
+            frame_begin
+            line_new; seg " "; job_title; line_put
+            for ((i = 0; i < OUT_ROWS; i++)); do line_new; seg " "; out_line "$i"; line_put; done
+            help="x Stop   ↑↓ PgUp PgDn scroll"
+            [[ -n $CHILD ]] || help="Enter back   c Copy all   s Save   p Plain view   ↑↓ PgUp PgDn scroll"
+            frame_end "$help"
+        fi
+        if ! tui_key "$([[ -n $CHILD ]] && echo 0.1 || echo 0.5)"; then
+            if tui_idle; then draw=1; fi
+            continue
+        fi
+        draw=1
+        case $KEY in
+            "@link") open_link "$PROJECT_URL"; continue ;;
+            up) out_scroll -1; continue ;;
+            down) out_scroll 1; continue ;;
+            c | s | p) [[ -z $CHILD ]] || { toast "Busy, try again when the job is done"; continue; } ;;
+            enter | esc | q) [[ -n $CHILD ]] || return 0 ;;
+        esac
+        out_key || true
+    done
+}
+
+# job_save — ask for a file and append the output of the finished job to it.
 job_save() {
     tui_prompt "Folder or file name for the text file:" "${OUTPUT:-$PWD/}"
-    [[ -n $REPLY ]] || return 1
-    if start_output_file "$REPLY" && cat "$1" >>"$OUTPUT_FILE"; then return 0; fi
+    [[ -n $REPLY ]] || return 0
+    if start_output_file "$REPLY" && cat "$JOB_LOG" >>"$OUTPUT_FILE"; then
+        toast "Saved: $OUTPUT_FILE" "$C_GOOD"
+        return 0
+    fi
     L_TOP=(" $OUTPUT_ERR")
-    tui_choose 0 "OK"
-    return 1
+    tui_choose 0 "o|OK"
+}
+
+# job_plain — print the output on the normal screen, where the terminal's own selection works.
+job_plain() {
+    tui_leave
+    printf '\n'
+    cat "$JOB_LOG"
+    printf '\nSelect and copy with your terminal, then press Enter to go back.'
+    read -rs || true
+    printf '\n'
+    tui_enter
+}
+
+# tui_instructions — the keys, followed by --help.
+tui_instructions() {
+    local top=0 rows=1 n i draw=1
+    local -a page=()
+    mapfile -t page < <(tui_help; echo; echo "--- harden-github --help"; echo; usage)
+    n=${#page[@]}
+    while :; do
+        if ((RESIZED)); then tui_size; draw=1; fi
+        rows=$((ROWS - 4))
+        ((top <= n - rows)) || top=$((n - rows))
+        ((top >= 0)) || top=0
+        if ((draw)); then
+            frame_begin
+            for ((i = top; i < n && i < top + rows; i++)); do
+                line_colour "${page[i]}"
+                put " ${page[i]}" "$REPLY"
+            done
+            frame_end "Esc close   ↑↓ PgUp PgDn scroll"
+            draw=0
+        fi
+        if ! tui_key 0.5; then
+            if tui_idle; then draw=1; fi
+            continue
+        fi
+        draw=1
+        case $KEY in
+            up) top=$((top - 1)) ;;
+            down) top=$((top + 1)) ;;
+            wheelup) top=$((top - 3)) ;;
+            wheeldown) top=$((top + 3)) ;;
+            pgup) top=$((top - rows)) ;;
+            pgdn | space) top=$((top + rows)) ;;
+            home) top=0 ;;
+            end) top=$n ;;
+            "@link") open_link "$PROJECT_URL" ;;
+            esc | enter | q | "?") return 0 ;;
+        esac
+    done
+}
+
+# tui_help — the text of the instructions.
+tui_help() {
+    cat <<'HELP'
+--- Keys
+
+Every highlighted letter is a key. Capital letters (Shift) tick something, small
+letters do something. A click with the mouse does the same as the key.
+
+  1 2          Harden: the same settings for many repositories.
+               Browse: one repository at a time.
+  ↑ ↓ ← → Tab  move; Space or Enter ticks a repository or an option
+  + -          tick all or none of the repositories that are listed
+  /            filter the repositories by name
+  D C A ...    tick the option with that letter
+  w t          another user or organization; write every run to a text file
+
+  d            dry run: show what would change, change nothing
+  a            apply: make the changes, after asking
+  v            show the current settings of the ticked repositories
+  x            stop (Ctrl-C too); running it again is safe
+  PgUp PgDn    scroll the output, also Home, End and the mouse wheel
+
+  c s p        copy the output, save it to a file, or show it without the menus
+  o            hide the options for more room for the output, or bring them back
+  F5 u ? q     read the repositories again, update, these instructions, quit
+
+The baseline is always applied: branch protection, secret scanning, private
+vulnerability reporting. It is safe to run again: what is on already is left
+alone. Only Browse can turn something off, after asking.
+
+To select text with the mouse, hold Shift, or use Plain view (p).
+HELP
 }
 
 # ---------------------------------------------------------------------------
@@ -3924,7 +4292,7 @@ tui_login() {
         top_wrap "$LOGIN_ERR"
         [[ -z ${GH_TOKEN-}${GITHUB_TOKEN-} ]] ||
             top_wrap "GH_TOKEN or GITHUB_TOKEN is set and used instead of a saved login. Unset it to log in here."
-        tui_choose 0 "Log in now" "Try again" "Quit"
+        tui_choose 0 "l|Log in now" "t|Try again" "q|Quit"
         case $REPLY in
             0)
                 tui_leave
@@ -3939,9 +4307,10 @@ tui_login() {
     done
 }
 
-# tui_load_repos — list the repositories of $OWNER; the ones from --repo are preselected.
+# tui_load_repos — list the repositories of $OWNER; the ones from --repo are preselected. Returns 1 when that
+# failed and the user went back; there are none then.
 tui_load_repos() {
-    local name info r i
+    local name info r i failed=0
     while :; do
         tui_message "Reading the list of repositories…"
         if query_repos nameWithOwner,isFork,isPrivate \
@@ -3950,8 +4319,8 @@ tui_load_repos() {
             break
         fi
         L_TOP=(" Listing repositories failed: $(tr '\n' ' ' <"$ERR_FILE")")
-        tui_choose 0 "Try again" "Back"
-        [[ $REPLY == 0 ]] || { LISTING=""; break; }
+        tui_choose 0 "t|Try again" "b|Back"
+        [[ $REPLY == 0 ]] || { LISTING="" failed=1; break; }
     done
     REPO_NAMES=() REPO_INFO=() REPO_ON=()
     while IFS=$'\t' read -r name info; do
@@ -3965,80 +4334,65 @@ tui_load_repos() {
         if ((i == ${#REPO_NAMES[@]})); then REPO_NAMES+=("$r") REPO_INFO+=("from --repo"); fi
         REPO_ON[i]=on
     done
+    main_filter
+    return "$failed"
 }
 
-# The flags dropdown: option, explanation, variable that holds it ("ci=MODE" for --ci).
+# The options of the main screen: key, flag, short and long explanation, variable that holds it ("ci=MODE"
+# for --ci). The keys are capitals, because small letters are actions.
 readonly FLAG_ROWS=(
-    "--dependabot|alerts, updates, dependabot.yml|DO_DEPENDABOT"
-    "--codeql|code scanning, default setup|DO_CODEQL"
-    "--actions|read-only token, approval for fork PRs|DO_ACTIONS"
-    "--immutable-releases|future releases cannot be changed|DO_IMMUTABLE"
-    "--ci auto|new CI: on release if container, else push|ci=auto"
-    "--ci push|new CI: on every pull request and push|ci=push"
-    "--ci release|new CI: only when a release is published|ci=release"
-    "--trivy|vulnerability scan along with the CI|DO_TRIVY"
-    "--trivy-weekly|vulnerability scan every Monday|DO_TRIVY_WEEKLY"
-    "--require-pr|default branch only by pull request|DO_REQUIRE_PR"
-    "--protect-tags|v* tags cannot be moved or deleted|DO_PROTECT_TAGS"
-    "--pin-actions|actions must be pinned to a commit SHA|DO_PIN_ACTIONS"
-    "--skip-forks|leave forked repositories alone|SKIP_FORKS"
+    "|baseline|always on|always applied: default branch, secret scanning, vulnerability reporting|"
+    "D|--dependabot|alerts and updates|alerts, security updates, dependabot.yml|DO_DEPENDABOT"
+    "C|--codeql|code scanning|code scanning, default setup|DO_CODEQL"
+    "A|--actions|harden Actions|read-only token, approval for fork PRs|DO_ACTIONS"
+    "I|--immutable-releases|lock them|future releases cannot be changed|DO_IMMUTABLE"
+    "R|--require-pr|PRs only|default branch only by pull request|DO_REQUIRE_PR"
+    "U|--ci auto|release or push|new CI: on release if container, else push|ci=auto"
+    "S|--ci push|on every push|new CI: on every pull request and push|ci=push"
+    "L|--ci release|on releases|new CI: only when a release is published|ci=release"
+    "T|--trivy|vulnerability scan|vulnerability scan along with the CI|DO_TRIVY"
+    "W|--trivy-weekly|on Mondays|vulnerability scan every Monday|DO_TRIVY_WEEKLY"
+    "P|--protect-tags|lock v* tags|v* tags cannot be moved or deleted|DO_PROTECT_TAGS"
+    "N|--pin-actions|SHA pins only|actions must be pinned to a commit SHA|DO_PIN_ACTIONS"
+    "F|--skip-forks|leave out forks|leave forked repositories alone|SKIP_FORKS"
 )
 
-# flag_state VAR — "on" or "off" for the third column of FLAG_ROWS.
+# flag_state VAR — "on" or "off" for the last column of FLAG_ROWS; the baseline has none and is fixed.
 flag_state() {
     REPLY=off
-    if [[ $1 == ci=* ]]; then
+    if [[ -z $1 ]]; then
+        REPLY=fixed
+    elif [[ $1 == ci=* ]]; then
         [[ $CI_MODE != "${1#ci=}" ]] || REPLY=on
     else
         [[ ${!1} != 1 ]] || REPLY=on
     fi
 }
 
+# flag_toggle INDEX — switch an option. The three --ci options exclude each other.
+flag_toggle() {
+    local var=${FLAG_ROWS[$1]##*|}
+    if [[ -z $var ]]; then toast "The baseline is always applied"; return 0; fi
+    flag_state "$var"
+    if [[ $var != ci=* ]]; then
+        if [[ $REPLY == on ]]; then printf -v "$var" 0; else printf -v "$var" 1; fi
+    elif [[ $REPLY == on ]]; then
+        CI_MODE=""
+    else
+        CI_MODE=${var#ci=}
+    fi
+}
+
 # flags_text — the chosen flags as they would be typed.
 flags_text() {
-    local row text=""
+    local row flag text=""
     for row in "${FLAG_ROWS[@]}"; do
         flag_state "${row##*|}"
-        [[ $REPLY != on ]] || text+="${text:+ }${row%%|*}"
+        [[ $REPLY == on ]] || continue
+        flag=${row#*|}
+        text+=" ${flag%%|*}"
     done
-    REPLY=${text:-baseline only}
-}
-
-# tui_pick_flags — the flags dropdown. The baseline is shown, but cannot be switched off.
-tui_pick_flags() {
-    local row i=0 var text
-    list_open 2
-    L_ITEMS=("baseline") L_STATE=(fixed) L_NOTES=("always: branch, secret scanning, reporting")
-    L_CUR=1
-    for row in "${FLAG_ROWS[@]}"; do
-        flag_state "${row##*|}"
-        L_ITEMS+=("${row%%|*}") L_STATE+=("$REPLY")
-        text=${row#*|}
-        L_NOTES+=("${text%|*}")
-        i=$((i + 1))
-        [[ ${row##*|} != ci=* ]] || L_GROUP[i]=ci
-    done
-    tui_list
-    [[ $L_KEY == enter ]] || return 0
-    CI_MODE="" i=0
-    for row in "${FLAG_ROWS[@]}"; do
-        i=$((i + 1)) var=${row##*|}
-        if [[ $var != ci=* ]]; then
-            printf -v "$var" '%d' "$([[ ${L_STATE[i]} == on ]] && echo 1 || echo 0)"
-        elif [[ ${L_STATE[i]} == on ]]; then
-            CI_MODE=${var#ci=}
-        fi
-    done
-}
-
-# tui_pick_repos — the repositories dropdown.
-tui_pick_repos() {
-    list_open 1
-    L_ITEMS=("${REPO_NAMES[@]}") L_NOTES=("${REPO_INFO[@]}") L_STATE=("${REPO_ON[@]}")
-    L_HELP="Space select   a all/none   / filter   Enter done   Esc cancel"
-    ((${#L_ITEMS[@]})) || L_NOTES=()
-    tui_list
-    [[ $L_KEY != enter ]] || REPO_ON=("${L_STATE[@]}")
+    REPLY=${text# }
 }
 
 # selected_repos — names of the selected repositories in SELECTED.
@@ -4051,77 +4405,443 @@ selected_repos() {
     done
 }
 
-# form_fields — labels and values of the four fields of the main screen in FORM.
-FORM=()
-form_fields() {
-    local width=$((COLS - 26)) value flags
-    selected_repos
+# command_text — set REPLY to the command line that does the same as the main screen.
+command_text() {
+    local text="harden-github" name
+    ((!DRY_RUN)) || text+=" --dry-run"
     flags_text
-    flags=$REPLY
-    case ${#SELECTED[@]} in
-        0) value="none selected" ;;
-        1) value=${SELECTED[0]} ;;
-        "${#REPO_NAMES[@]}") value="all ${#SELECTED[@]} repositories" ;;
-        *) value="${#SELECTED[@]} of ${#REPO_NAMES[@]} selected" ;;
-    esac
-    FORM=()
-    for value in "${OWNER:-$LOGIN}" "$value" "$flags" "${OUTPUT:-off}"; do
-        fit "$value" "$((width > 60 ? 60 : width))"
-        FORM+=("$REPLY")
-    done
-    FORM=("[ ${FORM[0]}   ]" "[ ${FORM[1]} ▾ ]" "[ ${FORM[2]} ▾ ]" "[ ${FORM[3]}   ]")
+    text+=${REPLY:+ $REPLY}
+    if [[ -n $OUTPUT ]]; then printf -v name '%q' "$OUTPUT"; text+=" -o $name"; fi
+    if ((${#SELECTED[@]} < ${#REPO_NAMES[@]})); then
+        for name in "${SELECTED[@]}"; do text+=" --repo $name"; done
+    else
+        text+=${OWNER:+ --owner $OWNER}
+    fi
+    REPLY=$text
 }
-readonly FORM_LABELS=("Owner" "Repositories" "Flags" "Text file")
 
-# list_open FIELD — prepare the list widget as the dropdown of a field of the main screen.
-list_open() {
+# ---------------------------------------------------------------------------
+# TUI: main screen (Harden)
+# ---------------------------------------------------------------------------
+# Settings above the output; beside it on wide terminals. M_SHOWN: indexes of the repositories that match
+# M_FILTER. The focus is in one section, repos or flags, at M_REPO (in M_SHOWN) or M_FLAG (in FLAG_ROWS).
+M_SHOWN=() M_FILTER="" M_TYPING=0 M_FOCUS=repos M_REPO=0 M_FLAG=1
+M_OPEN=1                                 # 0 = settings hidden, more room for the output
+M_WIDE=0 M_WIDTH=80 M_COLUMNS=2          # settings: beside the output, their width, options per line
+M_REPOS=1 M_REPOS_OFF=0 M_FLAGS=7 M_FLAGS_OFF=0 M_HEIGHT=1   # lines, and what is scrolled out of view
+readonly WIDE=150 WIDE_SETTINGS=80
+
+# main_filter — fill M_SHOWN.
+main_filter() {
     local i
-    form_fields
-    list_reset
-    for ((i = 0; i <= $1; i++)); do
-        fit "${FORM_LABELS[i]}" 13
-        L_TOP+=("   $REPLY  ${FORM[i]}")
+    M_SHOWN=()
+    for ((i = 0; i < ${#REPO_NAMES[@]}; i++)); do
+        [[ -n $M_FILTER && ${REPO_NAMES[i],,} != *"${M_FILTER,,}"* ]] || M_SHOWN+=("$i")
     done
-    L_BOX=1 L_HELP="Space select   / filter   Enter done   Esc cancel"
+    ((M_REPO < ${#M_SHOWN[@]})) || M_REPO=$((${#M_SHOWN[@]} > 0 ? ${#M_SHOWN[@]} - 1 : 0))
 }
 
-# batch DRY STATUS — main() for the selected repositories, inside tui_job.
+# blocked KEY — set REPLY to why this key can do nothing right now, or to nothing if it can.
+blocked() {
+    REPLY=""
+    case $1 in
+        d | a | v)
+            if [[ -n $CHILD ]]; then
+                REPLY="Busy, try again when the job is done"
+            elif ((${#SELECTED[@]} == 0)); then
+                REPLY="Tick a repository first: Space, a click, or + for all"
+            fi
+            ;;
+        x) [[ -n $CHILD ]] || REPLY="Nothing is running" ;;
+        c | s | p)
+            if [[ -n $CHILD ]]; then
+                REPLY="Busy, try again when the job is done"
+            elif ((${#JOB_LINES[@]} == 0)); then
+                REPLY="Nothing here yet, press d, a or v first"
+            fi
+            ;;
+        2 | w | t | u | f5) [[ -z $CHILD ]] || REPLY="Busy, try again when the job is done" ;;
+    esac
+}
+
+# main_layout — divide the screen: BODY lines between the tabs and the keys.
+main_layout() {
+    local body=$1 flags repos=${#M_SHOWN[@]} height room out=0
+    ((repos > 0)) || repos=1
+    M_WIDE=$((COLS >= WIDE)) M_WIDTH=$COLS M_COLUMNS=2
+    ((!M_WIDE || !M_OPEN)) || M_WIDTH=$WIDE_SETTINGS
+    ((M_WIDTH >= 60)) || M_COLUMNS=1
+    flags=$(((${#FLAG_ROWS[@]} + M_COLUMNS - 1) / M_COLUMNS))
+    if ((!M_OPEN)); then
+        M_HEIGHT=1
+        OUT_ROWS=$((body - 4))
+    else
+        height=$body
+        if ((!M_WIDE)); then
+            # Three lines of results are always there; output gets at least half of the rest.
+            ((${#JOB_LINES[@]} == 0 && JOB_TOTAL == 0)) || out=$(((body - 3) / 2))
+            height=$((body - 3 - out))
+        fi
+        room=$((height - 3))             # without the two headings and the last line
+        ((room >= 2)) || room=2
+        ((flags < room)) || flags=$((room - 1))
+        ((repos <= room - flags)) || {
+            ((room - flags >= 3 || room < 6)) || flags=$((room - (repos < 3 ? repos : 3)))
+            repos=$((repos < room - flags ? repos : room - flags))
+        }
+        M_REPOS=$repos M_FLAGS=$flags M_HEIGHT=$((repos + flags + 3))
+        OUT_ROWS=$((body - 3))
+        ((M_WIDE)) || OUT_ROWS=$((OUT_ROWS - M_HEIGHT))
+    fi
+    ((OUT_ROWS >= 1)) || OUT_ROWS=1
+    if ((M_WIDE && M_OPEN)); then job_width "$((COLS - M_WIDTH - 3))"; else job_width "$((COLS - 2))"; fi
+    out_scroll
+    # Keep the focus in view.
+    ((M_REPO >= M_REPOS_OFF)) || M_REPOS_OFF=$M_REPO
+    ((M_REPO < M_REPOS_OFF + M_REPOS)) || M_REPOS_OFF=$((M_REPO - M_REPOS + 1))
+    ((M_REPOS_OFF + M_REPOS <= ${#M_SHOWN[@]})) ||
+        M_REPOS_OFF=$((${#M_SHOWN[@]} > M_REPOS ? ${#M_SHOWN[@]} - M_REPOS : 0))
+    height=$((M_FLAG / M_COLUMNS))
+    ((height >= M_FLAGS_OFF)) || M_FLAGS_OFF=$height
+    ((height < M_FLAGS_OFF + M_FLAGS)) || M_FLAGS_OFF=$((height - M_FLAGS + 1))
+    flags=$(((${#FLAG_ROWS[@]} + M_COLUMNS - 1) / M_COLUMNS))
+    ((M_FLAGS_OFF + M_FLAGS <= flags)) || M_FLAGS_OFF=$((flags - M_FLAGS))
+}
+
+# main_flag INDEX COLUMN — add an option: its key, a checkbox, the flag and what it does.
+main_flag() {
+    local key flag short _long var start=$LEN sgr="" end=$LINE_END
+    IFS='|' read -r key flag short _long var <<<"${FLAG_ROWS[$1]}"
+    flag_state "$var"
+    [[ $M_FOCUS != flags || $M_FLAG != "$1" ]] || sgr=$C_SELECT
+    LINE_END=$2
+    seg "${key:- }" "$C_KEY"
+    seg " "
+    seg_box "$REPLY"
+    seg " $flag" "${sgr:-1}"
+    seg " " "$sgr"
+    seg " $short"
+    zone "$start" "@flag $1"
+    LINE_END=$end
+}
+
+# main_settings ROW — add a line of the settings.
+main_settings() {
+    local row=$1 i idx text sgr start end=$LINE_END
+    if ((!M_OPEN)); then
+        repo_count "${#SELECTED[@]}"
+        text=$REPLY
+        flags_text
+        start=$LEN
+        seg " ▶ $text selected, ${REPLY:-baseline only}   " "$C_TITLE"
+        seg "o" "$C_KEY"
+        seg " shows the options"
+        zone "$start" o
+        return 0
+    fi
+    LINE_END=$((M_WIDTH - 1))
+    if ((row == 0)); then
+        seg " ▼ Repositories: ${#SELECTED[@]} of ${#REPO_NAMES[@]}  " "$C_TITLE"
+        seg_button + All "$C_BUTTON"
+        seg_button - None "$C_BUTTON"
+        seg_button / Filter "$C_BUTTON"
+        if ((M_TYPING)); then
+            seg " filter: ${M_FILTER}_" "$C_WARN"
+            seg "  Enter keep, Esc clear" "$C_DIM"
+        elif [[ -n $M_FILTER ]]; then
+            seg " filter: $M_FILTER" "$C_WARN"
+        fi
+        ((M_REPOS >= ${#M_SHOWN[@]})) || seg "  ↑↓ $((M_REPO + 1))/${#M_SHOWN[@]}" "$C_DIM"
+    elif ((row <= M_REPOS)); then
+        i=$((M_REPOS_OFF + row - 1))
+        if ((i >= ${#M_SHOWN[@]})); then
+            text="nothing matches"
+            ((${#REPO_NAMES[@]})) || text="no repositories found for ${OWNER:-$LOGIN}"
+            ((i)) || seg "     $text" "$C_DIM"
+        else
+            idx=${M_SHOWN[i]} sgr="" start=$LEN
+            [[ $M_FOCUS != repos || $M_REPO != "$i" ]] || sgr=$C_SELECT
+            seg "   "
+            seg_box "${REPO_ON[idx]}"
+            seg " ${REPO_NAMES[idx]} " "$sgr"
+            seg "  ${REPO_INFO[idx]}" "$C_NOTE"
+            zone "$start" "@repo $i"
+        fi
+    elif ((row == M_REPOS + 1)); then
+        seg " ▼ Options" "$C_TITLE"
+        if [[ $M_FOCUS == flags ]]; then
+            text=${FLAG_ROWS[M_FLAG]#*|*|*|}
+            seg "  ${text%|*}" "$C_NOTE"
+        else
+            seg "  press the letter, " "$C_DIM"
+            seg "Shift" "$C_KEY"
+            seg " + " "$C_DIM"
+            seg "D" "$C_KEY"
+            seg " for --dependabot" "$C_DIM"
+        fi
+    elif ((row <= M_REPOS + 1 + M_FLAGS)); then
+        i=$(((M_FLAGS_OFF + row - M_REPOS - 2) * M_COLUMNS))
+        seg "   "
+        main_flag "$i" "$((M_COLUMNS == 2 ? M_WIDTH / 2 : LINE_END))"
+        if ((M_COLUMNS == 2 && i + 1 < ${#FLAG_ROWS[@]})); then
+            seg_to "$((M_WIDTH / 2 + 1))"
+            main_flag "$((i + 1))" "$LINE_END"
+        fi
+    elif ((row == M_HEIGHT - 1)); then
+        seg "  "
+        seg_key w "Owner: ${OWNER:-$LOGIN}"
+        seg " "
+        seg_key t "Text file: ${OUTPUT:-off}"
+    fi
+    LINE_END=$end
+}
+
+# main_results ROW — add a line of the results: buttons, command line, title, output.
+main_results() {
+    local state="" sgr=$C_DIM text
+    case $1 in
+        0)
+            seg " "
+            for state in "d|Dry run|$C_RUN" "a|Apply|$C_APPLY" "v|Show settings|$C_BUTTON" "x|Stop|$C_STOP"; do
+                sgr=${state##*|} state=${state%|*}
+                blocked "${state%%|*}"
+                seg_button "${state%%|*}" "${state#*|}" "$sgr" "${REPLY:+off}"
+            done
+            state="" sgr=$C_DIM
+            if [[ -n $CHILD ]]; then
+                duration "$((SECONDS - JOB_BEGIN))"
+                state="Running $REPLY"
+                ((!JOB_STOPPING)) || state="Stopping $REPLY"
+            elif ((JOB_TOTAL)); then
+                duration "$JOB_TOOK"
+                state="${#JOB_LINES[@]} lines, $REPLY"
+            fi
+            seg " $state" "$sgr"
+            ;;
+        1)
+            if ((${#SELECTED[@]})); then
+                command_text
+                text=" \$ $REPLY"
+                ((LEN + ${#text} <= LINE_END)) || text="${text:0:LINE_END - LEN - 1}…"
+                seg "$text" "$C_DIM"
+            else
+                seg " (no repository is ticked)" "$C_DIM"
+            fi
+            ;;
+        2) [[ -z $JOB_TITLE ]] || { seg " "; job_title; } ;;
+        *) (($1 - 3 >= OUT_ROWS)) || { seg " "; out_line "$(($1 - 3))"; } ;;
+    esac
+}
+
+# main_keys — the keys at the bottom, on one line or two.
+main_keys() {
+    local item key
+    line_new
+    for item in "d|Dry run" "a|Apply" "v|Show settings" "x|Stop" "c|Copy all" "s|Save" "p|Plain view" "" \
+        "o|Options" "F5|Refresh" "u|Update" "?|Instructions" "Space|Tick" "q|Quit"; do
+        if [[ -z $item ]]; then
+            if ((COLS < WIDE)); then line_put; line_new; fi
+            continue
+        fi
+        key=${item%%|*}
+        key_name "$key"
+        blocked "$REPLY"
+        REPLY=${REPLY:+off}
+        if [[ $key == o ]] && ((M_OPEN)); then REPLY=on; fi
+        if [[ $key == u && -z $REPLY ]] && ((NEWER)); then REPLY=on; fi
+        seg_key "$key" "${item#*|}" "$REPLY"
+    done
+    line_put
+}
+
+# main_draw — one frame of the main screen.
+main_draw() {
+    local row body keys=2
+    ((COLS < WIDE)) || keys=1
+    frame_begin
+    body=$((ROWS - Y - keys))
+    selected_repos
+    main_layout "$body"
+    for ((row = 0; row < body; row++)); do
+        line_new
+        if ((M_WIDE && M_OPEN)); then
+            main_settings "$row"
+            seg_to "$((M_WIDTH - 1))"
+            seg "│" "$C_DIM"
+            main_results "$row"
+        elif ((row < M_HEIGHT)); then
+            main_settings "$row"
+        else
+            main_results "$((row - M_HEIGHT))"
+        fi
+        line_put
+    done
+    main_keys
+    printf '%s' "$FRAME"
+}
+
+# main_move ROWS — move the focus, from the repositories into the options and back.
+main_move() {
+    local n=${#M_SHOWN[@]} to
+    if ((!M_OPEN)); then out_scroll "$1"; return 0; fi
+    if [[ $M_FOCUS == repos ]]; then
+        to=$((M_REPO + $1))
+        if ((to >= n)); then
+            M_FOCUS=flags M_FLAG=0
+        else
+            M_REPO=$((to > 0 ? to : 0))
+        fi
+    else
+        to=$((M_FLAG + $1 * M_COLUMNS))
+        if ((to < 0)); then
+            if ((n)); then M_FOCUS=repos M_REPO=$((n - 1)); fi
+        elif ((to < ${#FLAG_ROWS[@]})); then
+            M_FLAG=$to
+        fi
+    fi
+}
+
+# main_tick — switch what has the focus.
+main_tick() {
+    local i
+    ((M_OPEN)) || return 0
+    if [[ $M_FOCUS == flags ]]; then flag_toggle "$M_FLAG"; return 0; fi
+    ((${#M_SHOWN[@]})) || return 0
+    i=${M_SHOWN[M_REPO]}
+    if [[ ${REPO_ON[i]} == on ]]; then REPO_ON[i]=off; else REPO_ON[i]=on; fi
+}
+
+# main_run dry|apply|show — start the chosen flags for the selected repositories, on the main screen.
+main_run() {
+    local i count=${#SELECTED[@]} names
+    repo_count "$count"
+    case $1 in
+        dry) job_start "Dry run (no changes) for $REPLY" "$count" batch 1 0 ;;
+        show) job_start "Current settings of $REPLY" "$count" batch 0 1 ;;
+        apply)
+            printf -v names '%s, ' "${SELECTED[@]:0:8}"
+            names=${names%, }
+            ((count <= 8)) || names+=" and $((count - 8)) more"
+            L_TOP=(" Apply to $REPLY:")
+            top_wrap "$names"
+            L_TOP+=("" " Steps for each, leaving alone what is already on:")
+            plan_steps
+            for ((i = 0; i < ${#PLAN[@]}; i++)); do L_TOP+=("   $((i + 1)). ${PLAN[i]}"); done
+            tui_choose 0 "y|Yes, apply" "n|No, go back"
+            [[ $REPLY == 0 ]] || return 0
+            repo_count "$count"
+            job_start "Applying to $REPLY" "$count" batch 0 0
+            ;;
+    esac
+    # Not enough room for both: the output is what matters now. The o key brings the options back.
+    ((COLS >= WIDE || ROWS >= 36)) || M_OPEN=0
+}
+
+# batch DRY STATUS — main() for the selected repositories, inside a job.
 batch() {
     ((!$1)) || DRY_RUN=1
     DO_STATUS=$2 REPOS=("${SELECTED[@]}")
     main
 }
 
-# tui_batch preview|apply|show — run the chosen flags for the selected repositories.
-tui_batch() {
-    local i count names
-    selected_repos
-    count=${#SELECTED[@]}
-    if ((count == 0)); then
-        L_TOP=(" No repository is selected. Open \"Repositories\" and select some with Space.")
-        tui_choose 0 "OK"
+# main_key — do what KEY stands for. Returns 1 to quit.
+main_key() {
+    local i row
+    if ((M_TYPING && !CLICKED)); then
+        case $KEY in
+            enter) M_TYPING=0 M_FOCUS=repos ;;
+            esc) M_TYPING=0 M_FILTER="" ;;
+            backspace) M_FILTER=${M_FILTER%?} ;;
+            space | none) ;;
+            ?) M_FILTER+=$KEY M_REPO=0 ;;
+            *) M_TYPING=0; main_key; return "$?" ;;
+        esac
+        main_filter
         return 0
     fi
-    case $1 in
-        preview) repo_count "$count"; tui_job "Preview (no changes) for $REPLY" "$count" batch 1 0; return 0 ;;
-        show) repo_count "$count"; tui_job "Current settings of $REPLY" "$count" batch 0 1; return 0 ;;
+    FLASH=$KEY
+    selected_repos
+    blocked "$KEY"
+    if [[ -n $REPLY ]]; then toast "$REPLY"; return 0; fi
+    case $KEY in
+        d) main_run dry ;;
+        a) main_run apply ;;
+        v) main_run show ;;
+        o) M_OPEN=$((!M_OPEN)) ;;
+        w) tui_set_owner ;;
+        t) tui_set_output ;;
+        u) tui_update ;;
+        f5) tui_refresh ;;
+        "?") tui_instructions ;;
+        2) tui_browse ;;
+        /) M_OPEN=1 M_TYPING=1 M_FOCUS=repos ;;
+        + | -)
+            for i in "${M_SHOWN[@]}"; do
+                if [[ $KEY == + ]]; then REPO_ON[i]=on; else REPO_ON[i]=off; fi
+            done
+            ;;
+        up) main_move -1 ;;
+        down) main_move 1 ;;
+        left | right)
+            if ((M_OPEN)) && [[ $M_FOCUS == flags ]]; then
+                if [[ $KEY == left ]]; then i=$((M_FLAG - 1)); else i=$((M_FLAG + 1)); fi
+                ((i < 0 || i >= ${#FLAG_ROWS[@]})) || M_FLAG=$i
+            fi
+            ;;
+        tab) if [[ $M_FOCUS == repos ]]; then M_FOCUS=flags; else M_FOCUS=repos; fi ;;
+        space | enter) main_tick ;;
+        esc) if [[ -n $M_FILTER ]]; then M_FILTER=""; main_filter; fi ;;
+        "@link") open_link "$PROJECT_URL" ;;
+        "@repo "*) M_FOCUS=repos M_REPO=${KEY#* }; main_tick ;;
+        "@flag "*) M_FOCUS=flags M_FLAG=${KEY#* }; main_tick ;;
+        q)
+            [[ -n $CHILD ]] || return 1
+            # Let the job write its summary to the text file.
+            job_stop
+            toast "Stopping the job…"
+            main_draw
+            for ((i = 0; i < 100; i++)); do
+                job_poll || true
+                [[ -n $CHILD ]] || break
+                tui_key 0.1 || true
+            done
+            return 1
+            ;;
+        [A-Z])
+            for ((row = 0; row < ${#FLAG_ROWS[@]}; row++)); do
+                [[ ${FLAG_ROWS[row]%%|*} == "$KEY" ]] || continue
+                M_FOCUS=flags M_FLAG=$row
+                flag_toggle "$row"
+            done
+            ;;
+        *) out_key || true ;;
     esac
-    printf -v names '%s, ' "${SELECTED[@]:0:8}"
-    names=${names%, }
-    ((count <= 8)) || names+=" and $((count - 8)) more"
-    repo_count "$count"
-    L_TOP=(" Apply to $REPLY:")
-    top_wrap "$names"
-    L_TOP+=("" " Steps for each, leaving alone what is already on:")
-    plan_steps
-    for ((i = 0; i < ${#PLAN[@]}; i++)); do L_TOP+=("   $((i + 1)). ${PLAN[i]}"); done
-    tui_choose 0 "Apply" "Cancel"
-    [[ $REPLY == 0 ]] || return 0
-    repo_count "$count"
-    tui_job "Applying to $REPLY" "$count" batch 0 0
+    return 0
 }
 
-# change_repo KEY=STATE... — apply_settings for $R, inside tui_job.
+# tui_refresh — read the repositories again, keep what is ticked and say what has changed.
+tui_refresh() {
+    local -A before=()
+    local i name new=0 gone=0
+    local -a names=("${REPO_NAMES[@]}") info=("${REPO_INFO[@]}") ticked=("${REPO_ON[@]}")
+    for ((i = 0; i < ${#names[@]}; i++)); do before[${names[i]}]=${ticked[i]}; done
+    if ! tui_load_repos; then
+        REPO_NAMES=("${names[@]}") REPO_INFO=("${info[@]}") REPO_ON=("${ticked[@]}")
+        main_filter
+        return 0
+    fi
+    for ((i = 0; i < ${#REPO_NAMES[@]}; i++)); do
+        name=${REPO_NAMES[i]}
+        REPO_ON[i]=${before[$name]-off}
+        [[ -n ${before[$name]-} ]] || new=$((new + 1))
+    done
+    gone=$((${#names[@]} + new - ${#REPO_NAMES[@]}))
+    repo_count "${#REPO_NAMES[@]}"
+    if ((new + gone)); then REPLY+=", $new new, $gone gone"; else REPLY+=", nothing new"; fi
+    toast "Refreshed: $REPLY" "$C_GOOD"
+}
+
+# change_repo KEY=STATE... — apply_settings for $R, inside a job.
 change_repo() {
     SUMMARY_DONE=1                       # one repository: its own lines say it all
     n_total=1
@@ -4160,7 +4880,7 @@ tui_apply_settings() {
     ((!weaker)) || top_wrap "This makes the repository less secure."
     ((!replaced)) || top_wrap "$CI_FILE is replaced or removed; edits you made to it stay only in the git history."
     [[ -z $on ]] || top_wrap "Turn on: $on"
-    tui_choose "$weaker" "Apply ${#changes[@]} change(s)" "Back"
+    tui_choose "$weaker" "y|Yes, apply ${#changes[@]} change(s)" "b|Back"
     [[ $REPLY == 0 ]] || return 1
     tui_job "Changing $R" 1 change_repo "${changes[@]}"
 }
@@ -4179,10 +4899,11 @@ tui_settings() {
             list_reset
             L_CUR=$cur reload=0
             if ((rc)); then
-                L_ITEMS=("Try again")
+                L_ITEMS=("Try again") L_KEYS=(r)
             else
                 for key in "${SETTINGS[@]}"; do
-                    L_ITEMS+=("${SETTING_LABEL[$key]}") L_NOTES+=("${S_NOTE[$key]}") L_STATE+=("${S_STATE[$key]}")
+                    L_ITEMS+=("${SETTING_LABEL[$key]}") L_KEYS+=("${SETTING_KEY[$key]}")
+                    L_NOTES+=("${S_NOTE[$key]}") L_STATE+=("${S_STATE[$key]}")
                     [[ $key == ci_* ]] && L_GROUP+=(ci) || L_GROUP+=("")
                 done
                 L_WAS=("${L_STATE[@]}")
@@ -4190,21 +4911,22 @@ tui_settings() {
         fi
         L_TOP=(" Repository $((i + 1)) of $n:  ${REPO_NAMES[i]}   (${REPO_INFO[i]:-?})" " ${R_URL:-}" "")
         ((rc == 0)) || L_TOP+=("$(<"$TMP_DIR/load")" "")
-        L_DETAIL=1 L_HELP="Space on/off   Enter apply   ←→ other repo   r reload   Esc back"
-        tui_list "left right r"
+        L_DETAIL=1 L_HELP="Space on/off   a apply   ←→ other repo   r reload   ? Instructions   Esc back   q Quit"
+        tui_list "left right r a f5 1 2 q ?"
         cur=$L_CUR
         case $L_KEY in
-            left | right | esc)
+            left | right | esc | 1 | 2 | q)
                 step=0
                 case $L_KEY in left) step=-1 ;; right) step=1 ;; esac
                 key=$L_KEY
                 if [[ ${L_STATE[*]} != "${L_WAS[*]}" ]] && ! tui_discard; then continue; fi
                 REPLY=$i
-                [[ $key != esc ]] || return 0
+                case $key in 1 | q) LEAVE=$key; return 0 ;; esc | 2) return 0 ;; esac
                 i=$(((i + step + n) % n)) reload=1
                 ;;
-            r) reload=1 ;;
-            enter)
+            r | f5) reload=1 ;;
+            "?") tui_keep help_screen || true ;;
+            enter | a)
                 if ((rc)); then
                     reload=1
                 elif tui_keep tui_apply_settings; then
@@ -4218,41 +4940,58 @@ tui_settings() {
 # tui_keep COMMAND — run a screen that uses the list widget and restore the widget when it fails.
 tui_keep() {
     local items=("${L_ITEMS[@]}") notes=("${L_NOTES[@]}") state=("${L_STATE[@]}") was=("${L_WAS[@]}")
-    local group=("${L_GROUP[@]}") cur=$L_CUR
+    local group=("${L_GROUP[@]}") keys=("${L_KEYS[@]}") cur=$L_CUR
     if "$@"; then return 0; fi
     list_reset
     L_ITEMS=("${items[@]}") L_NOTES=("${notes[@]}") L_STATE=("${state[@]}") L_WAS=("${was[@]}")
-    L_GROUP=("${group[@]}") L_CUR=$cur
+    L_GROUP=("${group[@]}") L_KEYS=("${keys[@]}") L_CUR=$cur
+    return 1
+}
+
+# help_screen — tui_instructions for tui_keep: always back to the list.
+help_screen() {
+    tui_instructions
     return 1
 }
 
 # tui_discard — ask whether marked changes may be dropped. Returns 1 for no, with the list intact.
 tui_discard() {
-        ask() {
+    ask() {
         L_TOP=(" You marked changes to $R that are not applied yet.")
-        tui_choose 0 "Go back to them" "Drop them"
+        tui_choose 0 "b|Go back to them" "d|Drop them"
         [[ $REPLY == 1 ]]
     }
     tui_keep ask
 }
 
-# tui_browse — choose a repository, look at it, come back to the list.
+# tui_browse — choose a repository, look at it, come back to the list. LEAVE is q when the user wants to quit.
+LEAVE=""
 tui_browse() {
-    local cur=0
+    local cur=0 TAB=2
+    LEAVE=""
     if ((${#REPO_NAMES[@]} == 0)); then
         L_TOP=(" No repositories found for ${OWNER:-$LOGIN}.")
-        tui_choose 0 "OK"
+        tui_choose 0 "o|OK"
         return 0
     fi
     while :; do
         list_reset
         L_TOP=(" Browse: choose a repository to see and change its settings" "")
         L_ITEMS=("${REPO_NAMES[@]}") L_NOTES=("${REPO_INFO[@]}")
-        L_BOX=1 L_CUR=$cur L_HELP="↑↓ move   / filter   Enter open   Esc back"
-        tui_list
-        [[ $L_KEY == enter ]] || return 0
-        tui_settings "$L_CUR"
-        cur=$REPLY
+        L_BOX=1 L_CUR=$cur L_HELP="↑↓ move   / Filter   Enter open   F5 Refresh   ? Instructions   1 back to Harden   q Quit"
+        tui_list "1 q f5 ?"
+        cur=$L_CUR
+        case $L_KEY in
+            enter)
+                tui_settings "$cur"
+                cur=$REPLY
+                [[ -z $LEAVE ]] || return 0
+                ;;
+            f5) tui_refresh ;;
+            "?") tui_instructions ;;
+            q) LEAVE=q; return 0 ;;
+            *) return 0 ;;
+        esac
     done
 }
 
@@ -4267,7 +5006,7 @@ tui_set_output() {
         return 0
     fi
     L_TOP=(" ${OUTPUT_ERR:-cannot write to $OUTPUT_FILE}")
-    tui_choose 0 "OK"
+    tui_choose 0 "o|OK"
 }
 
 # tui_set_owner — another user or organization.
@@ -4276,12 +5015,13 @@ tui_set_owner() {
     [[ $REPLY != "${OWNER:-$LOGIN}" && -n $REPLY ]] || return 0
     if [[ ! $REPLY =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
         L_TOP=(" Not a valid user or organization name.")
-        tui_choose 0 "OK"
+        tui_choose 0 "o|OK"
         return 0
     fi
     OWNER=$REPLY REPOS=()
     [[ ${OWNER,,} != "${LOGIN,,}" ]] || OWNER=""
-    tui_load_repos
+    M_FILTER="" M_REPO=0 M_REPOS_OFF=0
+    tui_load_repos || true
 }
 
 # tui_update — look for a newer release, install it after asking and start it in place of this one.
@@ -4290,13 +5030,13 @@ tui_update() {
     L_TOP=()
     if ! find_release 2>/dev/null; then
         top_wrap "$UPDATE_ERR"
-        tui_choose 0 "OK"
+        tui_choose 0 "o|OK"
         return 0
     fi
     version_text
     L_TOP=(" $REPLY")
     if ! newer "$NEW_VERSION" "$VERSION"; then
-        tui_choose 0 "OK"
+        tui_choose 0 "o|OK"
         return 0
     fi
     release_notes "$VERSION" "$NEW_VERSION" 2>/dev/null
@@ -4310,14 +5050,14 @@ tui_update() {
     if ((DRY_RUN)); then UPDATE_ERR="this is a dry run"; fi
     if [[ -n $UPDATE_ERR ]] || ! find_self; then
         top_wrap "It cannot be installed from here: $UPDATE_ERR."
-        tui_choose 0 "OK"
+        tui_choose 0 "o|OK"
         return 0
     fi
     top_wrap "It replaces $SELF"
     top_wrap "The old version is kept as $SELF.bak"
     ((!NEED_SUDO)) || top_wrap "Only root may change ${SELF%/*}: sudo may ask for your password."
     L_TOP+=("" " harden-github then starts again. Your selection on the main screen is lost.")
-    tui_choose 0 "Update and restart" "Not now"
+    tui_choose 0 "y|Update and restart" "n|Not now"
     [[ $REPLY == 0 ]] || return 0
     tui_message "Installing version $NEW_VERSION…"
     if fetch_release 2>/dev/null; then
@@ -4334,7 +5074,7 @@ tui_update() {
     if [[ -n $UPDATE_ERR ]]; then
         L_TOP=()
         top_wrap "$UPDATE_ERR"
-        tui_choose 0 "OK"
+        tui_choose 0 "o|OK"
         return 0
     fi
     tui_restart
@@ -4350,21 +5090,21 @@ tui_restart() {
     HARDEN_GITHUB_UPDATED_FROM=$VERSION exec "$BASH" "$SELF" "${ORIG_ARGS[@]}"
 }
 
-# news_from FROM — fill NEWS: updated from version FROM, and the beginning of what is new.
+# news_from FROM — show where the output goes: updated from version FROM, and the beginning of what is new.
 news_from() {
     local API_TIMEOUT=5 API_TRIES=1 line
     local -a L_TOP=()
     release_notes "$1" "$VERSION"
     for line in "${NOTES[@]//\*\*/}"; do
-        # The menu below has to stay on the screen.
+        # Only the beginning; all of it is one click away.
         if ((${#L_TOP[@]} >= 8)); then L_TOP+=("   …"); break; fi
         top_wrap "$line"
     done
-    NEWS=(" ✓ Updated from version $1 to $VERSION. What is new:" "${L_TOP[@]}" "   $PROJECT_URL/releases/tag/v$VERSION" "")
+    job_show "Updated from version $1 to $VERSION. What is new:" "${L_TOP[@]}" "   $PROJECT_URL/releases/tag/v$VERSION"
 }
 
 # tui_start_check — look for a newer release when the menus start, install it and start it. Says so in
-# NEWS after the restart, or in NOTICE how things are. One short try: no network is no reason to wait.
+# the output after the restart, or in NOTICE how things are. One short try: no network is no reason to wait.
 # Does not install by itself in a dry run, in a git checkout, or where sudo would ask for a password.
 tui_start_check() {
     local from=$UPDATED_FROM
@@ -4385,11 +5125,11 @@ tui_start_check() {
         NOTICE="✓ Newest version ($VERSION)" C_NOTICE=$C_GOOD
         return 0
     fi
-    NOTICE="Version $NEW_VERSION is available" C_NOTICE=${C_WARN:-1}
+    NOTICE="Version $NEW_VERSION is available: press u" C_NOTICE=${C_WARN:-1} NEWER=1
     if ((DRY_RUN)); then return 0; fi
     if find_self; then
         if ((NEED_SUDO)); then
-            NEWS=(" ⚠ Version $NEW_VERSION is available. Choose Update to install it: that needs sudo here." "")
+            job_show "Version $NEW_VERSION is available" " Press u to install it: that needs sudo here."
             return 0
         fi
         tui_message "Installing version $NEW_VERSION…"
@@ -4398,12 +5138,12 @@ tui_start_check() {
     fi
     L_TOP=()
     top_wrap "$UPDATE_ERR"
-    NEWS=(" ⚠ Version $NEW_VERSION is available, but was not installed:" "${L_TOP[@]}" "")
+    job_show "Version $NEW_VERSION is available, but was not installed:" "${L_TOP[@]}"
 }
 
-# tui_main — the main screen.
+# tui_main — start the menus and run the main screen.
 tui_main() {
-    local cur=1 i
+    local draw=1 second=0 wait
     SUMMARY_DONE=1                       # only jobs have a summary
     # Character widths need a UTF-8 locale; jobs go back to the C locale of the command line.
     if [[ $(LC_ALL=C.UTF-8; i=→; echo "${#i}") == 1 ]] 2>/dev/null; then LC_ALL=C.UTF-8; fi
@@ -4413,34 +5153,25 @@ tui_main() {
     trap 'TUI_ERR="line $LINENO: $BASH_COMMAND"' ERR
     tui_enter
     tui_login || return 0
+    TAB=1
     tui_start_check
-    tui_load_repos
+    tui_load_repos || true
     while :; do
-        form_fields
-        list_reset
-        L_CUR=$cur L_HELP="↑↓ move   Enter open   q quit" L_TOP=("${NEWS[@]}")
-        L_ITEMS=("${FORM_LABELS[@]}" "" "Preview" "Apply" "Show settings" "Browse" "Update" "Quit")
-        L_NOTES=("${FORM[@]}" "" "dry run: show what would change"
-            "make the changes" "list the current settings of the selected repos"
-            "one repo at a time: see and change its settings"
-            "get the newest version of this script" "")
-        tui_list "q"
-        cur=$L_CUR
-        [[ $L_KEY != q ]] || return 0
-        [[ $L_KEY == enter ]] || continue
-        NEWS=()
-        case $cur in
-            0) tui_set_owner ;;
-            1) tui_pick_repos ;;
-            2) tui_pick_flags ;;
-            3) tui_set_output ;;
-            5) tui_batch preview ;;
-            6) tui_batch apply ;;
-            7) tui_batch show ;;
-            8) tui_browse ;;
-            9) tui_update ;;
-            10) return 0 ;;
-        esac
+        if ((RESIZED)); then tui_size; draw=1; fi
+        if job_poll; then draw=1; fi
+        # The clock of a running job.
+        if [[ -n $CHILD ]] && ((SECONDS != second)); then second=$SECONDS draw=1; fi
+        ((!draw)) || main_draw
+        draw=0 wait=0.5
+        [[ -z $FLASH ]] || wait=0.2
+        [[ -z $CHILD ]] || wait=0.1
+        if ! tui_key "$wait"; then
+            if tui_idle; then draw=1; fi
+            continue
+        fi
+        draw=1
+        main_key || return 0
+        [[ $LEAVE != q ]] || return 0
     done
 }
 
