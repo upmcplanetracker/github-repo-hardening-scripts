@@ -55,7 +55,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.12.1"
+readonly VERSION="1.12.2"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
@@ -3429,16 +3429,20 @@ CLICKED=0
 tui_key() {
     local c="" seq="" rc=0
     KEY="" CLICKED=0
-    IFS= read -rsn1 -t "$1" c || rc=$?
-    ((rc <= 128)) || return 1            # timeout or signal
-    ((rc == 0)) || exit 1                # end of file: the terminal is gone
+    # When a key comes just as the time is up, bash reads it but reports a timeout, so the key counts and
+    # not the status. -N1 and not -n1: that gives nothing for Enter, which would then look like no key.
+    IFS= read -rsN1 -t "$1" c || rc=$?
+    if [[ -z $c ]]; then
+        ((rc <= 128)) || return 1        # timeout or signal
+        ((rc == 0)) || exit 1            # end of file: the terminal is gone
+    fi
     case $c in
-        "") KEY=enter ;;
+        "" | $'\n') KEY=enter ;;
         " ") KEY=space ;;
         $'\t') KEY=tab ;;
         $'\x7f' | $'\b') KEY=backspace ;;
         $'\e')
-            while IFS= read -rsn1 -t 0.1 c; do
+            while IFS= read -rsN1 -t 0.1 c || [[ -n $c ]]; do
                 seq+=$c
                 [[ $seq == [[O] || $seq == [[O]*[^A-Za-z~] ]] || break
             done
