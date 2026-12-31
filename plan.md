@@ -24,3 +24,12 @@ removes itself. Only the drawing and key handling change. What a run does to a r
 - The 16 colors of the terminal theme; `NO_COLOR` still means none.
 
 **Rollback:** `mv harden-github.bak harden-github` after an update, or revert the PR.
+
+# Update check without the menus (1.12.0)
+
+**Goal:** a plain run says that there is a new version, as the menus do.
+
+- Only says it. Replacing the script in the middle of a typed command would run code nobody has seen, on all
+  repositories. `--update` installs it.
+- Only with a terminal on stdin and stderr: cron jobs stay as they are, with no extra call or mail.
+- One try of 5 seconds; no answer never stops a run.

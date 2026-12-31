@@ -2,6 +2,12 @@
 
 Newest first. `harden-github` shows the entries since your version when it updates.
 
+## 1.12.0
+
+No breaking changes.
+
+- **Runs without the menus look for a new version too**, when started in a terminal. They only say so; `--update` installs it. Cron jobs and pipes do not check, and `--no-update-check` turns it off.
+
 ## 1.11.0
 
 No breaking changes. The command line works as before.

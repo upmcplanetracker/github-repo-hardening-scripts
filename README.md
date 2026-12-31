@@ -46,7 +46,7 @@ It says whether that directory is in your `PATH`. If it is not, add it and reloa
 
 Only terminals that are already open need the `source`. If bash still starts an old copy, run `hash -r`.
 
-The menus look for a new release when they start, install it by themselves and list [what is new](CHANGELOG.md). If you have the newest one, the top right corner says that. `--no-update-check` turns this off. Without the menus, nothing updates by itself: use `harden-github --update`.
+The menus look for a new release when they start, install it by themselves and list [what is new](CHANGELOG.md). If you have the newest one, the top right corner says that. `--no-update-check` turns this off. Without the menus, a run in a terminal only says that there is a new version; install it with `harden-github --update`. Cron jobs do not check.
 
 To remove it: `harden-github --uninstall`. It shows what it deletes and asks first. Your repositories keep their settings.
 

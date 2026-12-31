@@ -24,7 +24,8 @@
 #   (default)     command line, no questions asked
 #   --tui         menus: pick repositories and flags, or browse one repository at a time and turn
 #                 single settings on or off (the only place where anything can be turned off).
-#                 They update this script at the start; --no-update-check turns that off
+#                 They update this script at the start; a plain run in a terminal only says that there
+#                 is a new version. --no-update-check turns both off
 #   --update      replace this script with its newest release (also in the menus)
 # Install, to run it from any directory as "harden-github":
 #   ./harden-github --install        copies it to ~/.local/bin; --install DIR to any other directory
@@ -54,7 +55,7 @@ readonly USER_NO_COLOR=${NO_COLOR-}   # what the user wants; the export below is
 export NO_COLOR=1 GH_PAGER=cat GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
 export LC_ALL=C                  # locale-independent matching and case folding
 
-readonly VERSION="1.11.0"
+readonly VERSION="1.12.0"
 readonly PROJECT_URL="https://github.com/upmcplanetracker/github-repo-hardening-scripts"
 readonly PROJECT=${PROJECT_URL#https://github.com/}
 readonly API_VERSION="2022-11-28"
@@ -103,7 +104,7 @@ DRY_RUN=0
 SKIP_FORKS=0
 ASSUME_YES=0
 DO_UPDATE=0
-AUTO_UPDATE=1                    # look for a new version when the menus start
+AUTO_UPDATE=1                    # look for a new version at the start
 DO_INSTALL=0
 DO_UNINSTALL=0
 INSTALL_DIR=""                   # --install or --uninstall as typed; empty = default
@@ -148,8 +149,9 @@ Stricter hardening (off by default, not part of --all: these can block pushes or
 Interface
   --tui               menus instead of a plain run; other options given with it are
                       preselected (see docs/CONFIGURATION.md)
-  --no-update-check   with --tui: do not look for a new version at the start. Without
-                      this, the menus install it by themselves and start again
+  --no-update-check   do not look for a new version at the start. Without this, the
+                      menus install it by themselves and start again; a plain run
+                      in a terminal only says so
   -o, --output PATH   also append the output to a text file. A directory gets a file
                       named harden_github_DATE_TIME.txt; spaces in a file name
                       become underscores
@@ -2953,7 +2955,23 @@ main() {
     ((n_fail == 0 && !LIST_TRUNCATED)) || return 1
 }
 
+# cli_update_check — say whether there is a newer release, before the plan is shown. Installs nothing: this run
+# does what was typed, with the version that was started. Only when someone is there to read it, so cron jobs,
+# services and pipes make no extra call. On stderr, and not in the --output file. One short try.
+cli_update_check() {
+    ((AUTO_UPDATE)) && [[ -t 0 && -t 2 ]] || return 0
+    local API_TIMEOUT=5 API_TRIES=1
+    if ! find_release 2>/dev/null; then
+        echo "Could not look for a new version." >&2
+        return 0
+    fi
+    version_text
+    if newer "$NEW_VERSION" "$VERSION"; then REPLY="⚠ $REPLY To install it: harden-github --update"; fi
+    echo "$REPLY" >&2
+}
+
 run_cli() {
+    cli_update_check
     [[ -z $OUTPUT ]] || open_output "$OUTPUT"
     main
 }
