@@ -1846,7 +1846,34 @@ check "script untouched" same "$SCRIPT" "$REAL_SCRIPT"
 SCRIPT=$REAL_SCRIPT
 teardown
 run_cli_calls() { setup; run --status; calls_matching 'releases/latest'; teardown; }
-check "without the menus: never looks" test "$(run_cli_calls)" -eq 0
+check "without a terminal: never looks" test "$(run_cli_calls)" -eq 0
+
+TEST="update check without the menus"
+installed; release 99.0.0
+ask 'n\n'
+check "newer: says so and how" grep -qF "Version 99.0.0 is available, this is $("$REAL_SCRIPT" --version | cut -d ' ' -f 2). To install it: harden-github --update" <<<"$OUT"
+check "before the question" test "$(grep -n '99.0.0 is available' <<<"$OUT" | cut -d: -f1)" -lt "$(grep -nF '[y/N]' <<<"$OUT" | cut -d: -f1)"
+check "installs nothing" same "$SCRIPT" "$REAL_SCRIPT"
+rm -f "$T/typescript"
+ask 'n\n' -o "$T/log"
+check "with --output: on the screen" grep -qF "99.0.0 is available" <<<"$OUT"
+check "with --output: not in the file" test "$(grep -c '99.0.0' "$T/log.txt")" -eq 0
+rm -f "$T/typescript"; : >"$T/calls"
+ask 'n\n' --no-update-check
+check "--no-update-check: does not look" test "$(calls_matching 'releases/latest')" -eq 0
+check "--no-update-check: runs" grep -qF '[y/N]' <<<"$OUT"
+rm -f "$T/typescript"
+release "$("$REAL_SCRIPT" --version | cut -d ' ' -f 2)"
+ask 'n\n'
+check "newest: says so" grep -qF "the newest version." <<<"$OUT"
+rm -f "$T/typescript" "$T/sleeps"
+route GET "$PROJECT/releases/latest" 000 ''
+ask 'y\n'
+check "no answer: says so" grep -qF "Could not look for a new version." <<<"$OUT"
+check "no answer: runs anyway" test "$RC:$(grep -c '^--- o/r ---' <<<"$OUT")" = 0:1
+check "no answer: no retry" test ! -s "$T/sleeps"
+SCRIPT=$REAL_SCRIPT
+teardown
 
 TEST="TUI: update"
 installed; release 99.0.0

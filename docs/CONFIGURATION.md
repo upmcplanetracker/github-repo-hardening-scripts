@@ -23,7 +23,7 @@ Options
 | `--repo OWNER/NAME` | Only this repository. Repeat it for more than one. Cannot be combined with `--owner` |
 | `--skip-forks` | Leave forked repositories alone |
 | `--tui` | Menus instead of a plain run (see below). Other options given with it are preselected |
-| `--no-update-check` | With `--tui`: do not look for a new version at the start (see "Updating") |
+| `--no-update-check` | Do not look for a new version at the start (see "Updating") |
 | `-o PATH`, `--output PATH` | Also append the output to a text file (see below) |
 | `--status` | Only list the current settings of the repositories. Changes nothing |
 | `--dependabot` | Dependabot alerts, security updates and `.github/dependabot.yml` (see below) |
@@ -136,7 +136,10 @@ They only say that there is a new version, and do not install it by themselves:
 * in a git checkout, or with `--dry-run`.
 
 `--no-update-check` turns all of this off; for good with `alias harden='harden-github --tui --no-update-check'`.
-Runs without the menus, such as cron jobs, never check and never update.
+
+Runs without the menus check too when they are started in a terminal, also with 5 seconds at most. They say
+whether there is a new version before they show the plan, and never install it: use `--update`. The message goes
+to standard error, not to the `--output` file. Cron jobs, services and runs with redirected input never check.
 
 > An update runs with your GitHub login, without you having looked at it. If you prefer to read changes first, use
 > `--no-update-check` and `--update`.
