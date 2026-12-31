@@ -1950,6 +1950,23 @@ tui_stop
 check "mouse given back" grep -aqF $'\e[?1000l' "$T/screen"
 teardown
 
+# bash reports a timeout for a key that comes just as the time is up. `read` is replaced, because that moment
+# cannot be hit on purpose: it takes the next of $FEED and then says that the time was up.
+TEST="TUI: a key at the last moment counts"
+late_key() (
+    eval "$(sed -n '/^tui_key() {$/,/^}$/p' "$SCRIPT")"
+    # shellcheck disable=SC2034,SC2317,SC2329  # called by tui_key, whose variable c is
+    read() { [[ $1 == -rsN1 ]] || return 1; c=${FEED:0:1} FEED=${FEED:1}; return 142; }
+    FEED=$1 KEY=""
+    tui_key 0.1 || KEY=none-came
+    [[ $KEY == "$2" ]]
+)
+check "a letter" late_key x x
+check "Enter" late_key $'\n' enter
+check "an arrow" late_key $'\e[A' up
+check "Esc" late_key $'\e' esc
+check "no key is still no key" late_key "" none-came
+
 TEST="TUI: stops a job, not the TUI"
 setup
 echo "GET repos/o/r/private-vulnerability-reporting" >"$T/hang"

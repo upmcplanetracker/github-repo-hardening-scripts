@@ -2,6 +2,12 @@
 
 Newest first. `harden-github` shows the entries since your version when it updates.
 
+## 1.12.2
+
+No breaking changes.
+
+- **Menus: keys were sometimes ignored.** About 1 in 70 did nothing when it was pressed at an unlucky moment, `x` to stop a job and Enter included.
+
 ## 1.12.1
 
 - The tests use made-up names and addresses. The script works as before.
