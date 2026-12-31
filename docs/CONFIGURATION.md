@@ -48,18 +48,36 @@ Options
 Menus (`--tui`)
 ---------------
 
-The login is checked first; without one, you can log in from there. The main screen has the owner, a
-dropdown with your repositories, a dropdown with the flags, and the text file. Then:
+The login is checked first; without one, you can log in from there. Every highlighted letter is a key, and a
+click does the same. Capital letters tick something, small letters do something. `?` shows all of this.
 
-* **Preview** runs the chosen flags as a dry run, **Apply** makes the changes after asking.
-* **Show settings** lists the current settings of the selected repositories.
-* **Update** installs the newest release of the script.
-* **Browse** shows one repository at a time, with its settings as checkboxes. `Space` marks changes,
-  `Enter` applies them after asking, `←` `→` go to the previous and next repository.
+**`1` Harden** has your repositories and the options as checkboxes, and the output below them (beside them from
+150 columns). It also shows the command line that does the same.
 
-`[x]` is on, `[ ]` is off, `[-]` is not available or not changeable from here, `[?]` could not be read. The
-line below the list says why. In a dropdown, `a` selects all, `/` filters. `Ctrl-C` stops a running job;
-`s` saves its output to a text file. With `--dry-run`, nothing in the menus changes anything.
+| Key | |
+|---|---|
+| `Space`, `Enter` | tick what is selected; arrows and `Tab` move |
+| `D` `C` `A` `I` `R` `U` `S` `L` `T` `W` `P` `N` `F` | tick the option with that letter |
+| `+` `-` | tick all or none of the listed repositories |
+| `/` | filter the repositories by name |
+| `w` `t` | another owner; write every run to a text file |
+| `d` | dry run |
+| `a` | apply, after asking |
+| `v` | show the current settings of the ticked repositories |
+| `x`, `Ctrl-C` | stop a run |
+| `PgUp` `PgDn` `Home` `End` | scroll the output |
+| `c` `s` `p` | copy the output, save it to a text file, or show it outside the menus |
+| `o` | hide or show the options. A run hides them by itself in terminals of less than 36 lines |
+| `F5` `u` `q` | read the repositories again, update the script, quit |
+
+**`2` Browse** shows one repository at a time, with its settings as checkboxes. `Space` or the letter marks a
+change, `a` applies the marked ones after asking, `←` `→` go to the previous and next repository.
+
+An `X` is on, an empty box is off, `-` is not available or not changeable from here, `?` could not be read. With
+`--dry-run`, nothing in the menus changes anything.
+
+To select text with the mouse, hold `Shift`, or use `p`. If `c` leaves nothing to paste, your terminal blocks it:
+use `p` too.
 
 Browse is the only place where the script turns things off. It works on GitHub's own settings and on the
 files the script made itself. Your own workflows, `dependabot.yml`, tag rulesets and CodeQL workflows are
@@ -109,12 +127,12 @@ Updating
 --------
 
 The menus look for a new release every time they start. If there is one, they install it, start it with the same
-options, and say which version it was and is now. Otherwise the bottom right corner says that you have the newest
+options, and say which version it was and is now. Otherwise the top right corner says that you have the newest
 version. The check gets one try of 5 seconds, so a slow network does not hold you up.
 
 They only say that there is a new version, and do not install it by themselves:
 
-* where only root may write, because `sudo` would ask for your password. Choose *Update*.
+* where only root may write, because `sudo` would ask for your password. Press `u`.
 * in a git checkout, or with `--dry-run`.
 
 `--no-update-check` turns all of this off; for good with `alias harden='harden-github --tui --no-update-check'`.

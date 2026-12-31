@@ -2,6 +2,15 @@
 
 Newest first. `harden-github` shows the entries since your version when it updates.
 
+## 1.11.0
+
+No breaking changes. The command line works as before.
+
+- **New look for the menus**, like [podman-audit-tui](https://github.com/upmcplanetracker/podman-audit-tui): repositories, options and output on one page, more color, and *Harden* and *Browse* as tabs.
+- **Every choice shows its key.** `D` ticks `--dependabot`, `d` starts a dry run, `a` applies. Settings in Browse and the answers to questions have letters too. The mouse works as well.
+- The output stays on the page: copy it (`c`), save it (`s`) or show it plain (`p`). `x` stops a run, `F5` reads the repositories again, `?` shows instructions.
+- The main page shows the command line that does the same.
+
 ## 1.10.0
 
 No breaking changes.
