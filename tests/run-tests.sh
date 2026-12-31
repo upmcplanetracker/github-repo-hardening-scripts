@@ -1023,10 +1023,10 @@ check "not with other options" grep -q "cannot be combined" <<<"$OUT"
 OUT=$(PATH="$T/bin:$PATH" HOME="$T" bash -s -- --install <"$REAL_SCRIPT" 2>&1); RC=$?
 check "piped into bash: says to download it" grep -q "download it first" <<<"$OUT"
 if ((EUID == 0)); then
-    SUDO_USER=eric run_install --install
+    SUDO_USER=anna run_install --install
     check "with sudo and no directory: exit 2" test "$RC" -eq 2
     check "with sudo and no directory: says why" grep -q "without sudo" <<<"$OUT"
-    SUDO_USER=eric run_install --install "$T/system"
+    SUDO_USER=anna run_install --install "$T/system"
     check "with sudo and a directory" test -x "$T/system/harden-github"
 fi
 check "nothing in the home directory" test ! -e "$T/.local"
@@ -1132,8 +1132,8 @@ check "no release: exit 2" test "$RC" -eq 2
 touch "$T/logged_out"; run --update
 check "no login: says how" grep -q "gh auth login" <<<"$OUT"
 if ((EUID == 0)); then
-    SUDO_USER=eric run --update
-    check "started with sudo: says to leave it out" grep -q "run it without sudo: the login belongs to eric" <<<"$OUT"
+    SUDO_USER=anna run --update
+    check "started with sudo: says to leave it out" grep -q "run it without sudo: the login belongs to anna" <<<"$OUT"
 fi
 rm "$T/logged_out"
 check "script untouched" same "$SCRIPT" "$REAL_SCRIPT"
