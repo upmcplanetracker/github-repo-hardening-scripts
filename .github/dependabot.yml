@@ -4,3 +4,6 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # New versions wait a week: hijacked releases are usually found within days. Security updates do not wait.
+    cooldown:
+      default-days: 7
